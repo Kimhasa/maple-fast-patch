@@ -33,7 +33,7 @@ impl Unknown {
         match self {
             Unknown::Windows(code) => format!("확인 실패 (오류 {code})"),
             Unknown::Http(status) => format!("확인 실패 (HTTP {status})"),
-            Unknown::NoConnection => "확인 실패 (연결 실패)".to_owned(),
+            Unknown::NoConnection => "서버 연결 실패".to_owned(),
             Unknown::NoAnswer | Unknown::Skipped => "확인 실패".to_owned(),
         }
     }
@@ -186,7 +186,9 @@ pub enum How {
     NotFound,
 }
 
-/// What the registry says about the game. Reported and not gone by.
+/// What the registry says about the game. Reported, and gone by for one thing: of the
+/// folder it names, its number helps to tell a version that the list of known files does
+/// not reach from files that are broken (see [`crate::verdict::beyond_the_list`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Registry {
     /// The install folder Nexon's installer wrote down.
@@ -551,6 +553,7 @@ impl Facts {
             how: How::NotFound,
             install: None,
             registry: Registry::default(),
+            vouched: None,
             game_drive: Err(Unknown::Skipped),
             room: None,
             other_volumes: Vec::new(),
@@ -582,10 +585,12 @@ pub struct Facts {
     /// steps that were asked for included. Neither counts the waiting for an answer.
     pub took: (f64, f64),
     /// The newest state each table of known file states knows, for the live client and the
-    /// test world.
+    /// test world: the tables built into the program, and for the client that was found,
+    /// the table its files were held against.
     pub tables: [State; 2],
-    /// The table for the client that was found was read from a file, and is not the one
-    /// built into the program.
+    /// The table for the client that was found was handed in by whoever started the check,
+    /// read from a file. It is neither the one built into the program nor what the caller
+    /// has added to that one from the patches it applied.
     pub table_given: bool,
     /// The kind of drive the program was started from.
     pub started_from: Fact<DriveKind>,
@@ -603,6 +608,10 @@ pub struct Facts {
     pub how: How,
     pub install: Option<PathBuf>,
     pub registry: Registry,
+    /// The state whoever started the check knows the folder to be at by what it has done
+    /// itself, where it said so in its request (`Request::vouched`). Not reported by
+    /// itself: it is gone by as one of the folder's marks.
+    pub vouched: Option<State>,
     pub game_drive: Fact<Volume>,
     /// What the patch that is waiting needs of the game's drive, where the caller knows.
     pub room: Option<Room>,

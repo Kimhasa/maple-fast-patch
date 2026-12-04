@@ -6,11 +6,13 @@ import { clients } from "./Sidebar";
 /** The clients in the order of their tabs: the live game first. */
 const order: ServerId[] = ["live", "test"];
 
-/** The client whose tab was open last: the page comes back to it when it is opened again. */
-let lastOpen: ServerId = "live";
-
 type Props = {
   sites: SiteView[];
+  /**
+   * The client whose tab is open: the one chosen last, or the one whose page opened this one.
+   * The page comes back to it when it is opened again.
+   */
+  tab: ServerId;
   /** How far each check of a client's game files is that is at work. */
   checks: Checking[];
   /** The client whose report was just copied. */
@@ -77,12 +79,7 @@ function Report({ text }: { text: string }) {
  * once it is asked for. The backend words all of it, the names of the answers too; with no
  * folder to look at there is nothing to show, and the page is empty.
  */
-export default function DiagnosisPage({ sites, checks, copied, inert }: Props) {
-  const [open, setOpen] = useState(lastOpen);
-  const show = (server: ServerId) => {
-    lastOpen = server;
-    setOpen(server);
-  };
+export default function DiagnosisPage({ sites, tab: open, checks, copied, inert }: Props) {
   /** The whole report was asked for. It is put away again when the page is left: the page begins without it. */
   const [detailed, setDetailed] = useState(false);
   const tabs = order.flatMap((server) => sites.filter((site) => site.server === server && site.diagnosis !== null));
@@ -103,7 +100,7 @@ export default function DiagnosisPage({ sites, checks, copied, inert }: Props) {
     const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
     if (!step) return;
     const next = tabs[(tabs.indexOf(site) + step + tabs.length) % tabs.length].server;
-    show(next);
+    patcher.showTab(next);
     document.getElementById(`tab-${next}`)?.focus();
   };
   return (
@@ -118,7 +115,7 @@ export default function DiagnosisPage({ sites, checks, copied, inert }: Props) {
               aria-selected={tab === site}
               aria-controls="tab-panel"
               tabIndex={tab === site ? 0 : -1}
-              onClick={() => show(tab.server)}
+              onClick={() => patcher.showTab(tab.server)}
             >
               {clients[tab.server].label}
             </button>

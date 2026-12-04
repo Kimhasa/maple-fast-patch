@@ -243,6 +243,12 @@ impl StandIns {
         }
     }
 
+    /// Whether something stands in for Nexon's patch server: the patch files are then not
+    /// Nexon's.
+    pub(crate) fn for_patch_files(&self) -> bool {
+        self.patch_files.is_some()
+    }
+
     /// The address that stands in for the inspection service's.
     pub(crate) fn inspection(&self) -> Option<&str> {
         self.inspection.as_deref()

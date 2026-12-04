@@ -3,7 +3,7 @@ name = "mfp-check"
 description = "Says what kind of PC this is (a home PC, or a PC room seat with or without a disk of its own) and whether a patch ahead of time is expected to work on it."
 # The diagnostic counts its own versions: a report names the one that wrote it, and that
 # tells which rules it was read by.
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 publish = false

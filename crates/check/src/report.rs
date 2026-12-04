@@ -28,7 +28,7 @@ use crate::privacy::Scrub;
 use crate::units::{
     count, gb, gigabytes, korean_time, line_speed, megabytes_a_second, milliseconds, size, speed, took,
 };
-use crate::verdict::{Evidence, Kind, Outlook, ROOM_NEEDED, Verdict, dip, gone_by, verdict};
+use crate::verdict::{Evidence, Kind, Outlook, ROOM_NEEDED, Verdict, beyond_the_list, dip, gone_by, verdict};
 
 /// What the app is called.
 const APP_NAME: &str = "Maple Fast Patch";
@@ -276,7 +276,7 @@ fn tidy(text: &str) -> String {
 }
 
 /// Something about a volume with the volume's letter in front, where it has one:
-/// `D: 여유 200.0 GB`.
+/// `D: 여유 200.0GB`.
 fn on(letter: &str, said: &str) -> String {
     if letter.is_empty() { said.to_owned() } else { format!("{letter} {said}") }
 }
@@ -348,7 +348,7 @@ fn summary(facts: &Facts, scrub: &Scrub, judged: &Verdict) -> Vec<Row> {
     let possible = match takes {
         Takes::Yes => "가능".to_owned(),
         Takes::Immediately => "즉시 패치로 가능".to_owned(),
-        Takes::No => format!("불가능 ({})", judged.patch_plain.reason),
+        Takes::No => format!("불가 · {}", judged.patch_plain.reason),
         Takes::Unknown => "확인 불가".to_owned(),
     };
     let mut rows = vec![Row::of("전체 검사 결과", overall), Row::of("패치 가능 여부", possible)];
@@ -362,12 +362,12 @@ fn summary(facts: &Facts, scrub: &Scrub, judged: &Verdict) -> Vec<Row> {
     }
     let kept = match judged.kept {
         Outlook::Expected => "가능",
-        Outlook::Unlikely => "불가능 (재부팅·로그아웃 시 초기화)",
+        Outlook::Unlikely => "불가 · 재부팅·로그아웃 시 초기화",
         Outlook::Unknown => "확인 불가",
     };
     rows.push(Row::of("패치 유지 여부", kept));
     if judged.kind == Kind::Diskless {
-        rows.push(Row::of("자리 이동", "재패치 필요"));
+        rows.push(Row::of("자리 이동", "다시 패치 필요"));
     }
     rows
 }
@@ -382,13 +382,13 @@ fn pc(facts: &Facts, scrub: &Scrub, judged: &Verdict) -> Vec<Row> {
         Kind::Ordinary | Kind::DiskWithRestore => "일반 PC",
     };
     let disk = match judged.kind {
-        Kind::Diskless => "노하드 (서버 디스크 방식)",
+        Kind::Diskless => "노하드(서버 디스크 방식)",
         Kind::Ordinary => "PC 내장 디스크",
         Kind::DiskWithRestore => "복구 프로그램 사용",
         Kind::Unknown => "확인 불가",
     };
     let kept_on = match judged.kind {
-        Kind::Diskless => "매장 서버 (네트워크)",
+        Kind::Diskless => "매장 서버(네트워크)",
         Kind::Ordinary | Kind::DiskWithRestore => "이 PC의 디스크",
         Kind::Unknown => "확인 불가",
     };
@@ -452,9 +452,9 @@ fn volume_row(volume: &Volume, role: &str, scrub: &Scrub) -> Row {
         device = vec![format!("장치 정보 {}", Unknown::NoAnswer.label())];
     }
     let room = match (&volume.free, &volume.total) {
-        (Ok(free), Ok(total)) => format!("여유 {} / {} GB", gigabytes(*free), gigabytes(*total)),
-        (Err(why), Ok(total)) => format!("여유 {} / {} GB", why.label(), gigabytes(*total)),
-        (Ok(free), Err(why)) => format!("여유 {} GB / 전체 {}", gigabytes(*free), why.label()),
+        (Ok(free), Ok(total)) => format!("여유 {}GB / 전체 {}GB", gigabytes(*free), gigabytes(*total)),
+        (Err(why), Ok(total)) => format!("여유 {} / 전체 {}GB", why.label(), gigabytes(*total)),
+        (Ok(free), Err(why)) => format!("여유 {}GB / 전체 {}", gigabytes(*free), why.label()),
         (Err(why), Err(_)) => format!("여유 {}", why.label()),
     };
     Row::with(&on(&scrub.text(&volume.letter), role), &device).under(&[room])
@@ -539,13 +539,17 @@ fn install(facts: &Facts, scrub: &Scrub) -> Vec<Row> {
     rows.push(Row::whole("설치 경로", &scrub.path(folder)));
     let game = facts.game.as_ref();
     // The version is the one the folder's files are at, by the comparison that is gone
-    // by. Where they fit none, as with a file missing, it is the one the game's own
-    // patcher logged last. Without such a line, the version the game's program carries is
-    // all there is, and that is shown as the four numbers it is.
+    // by. Where they fit none, it is the state the folder's marks place it at beyond the
+    // list of known files, as the rows of the comparison name it: the newest of the marks,
+    // which may be what whoever started the check knows of it. Otherwise, as with a file
+    // missing, it is the one the game's own patcher logged last. Without such a line, the
+    // version the game's program carries is all there is, and that is shown as the four
+    // numbers it is.
     let compared = gone_by(facts);
     let either = compared.map_or(&[][..], |compared| &compared.either[..]);
     let logged = game.and_then(|game| game.patcher_log.as_deref()).and_then(State::logged);
-    let at = compared.and_then(|compared| compared.at).or(logged.filter(|_| either.is_empty()));
+    let beyond = compared.and_then(|compared| beyond_the_list(facts, compared));
+    let at = compared.and_then(|compared| compared.at).or(beyond).or(logged.filter(|_| either.is_empty()));
     let carried = game.and_then(|game| game.file_version.ok());
     let carried = carried.map(|version| format!("파일 버전 {}", version.map(|part| part.to_string()).join(".")));
     let current = match (at, either, compared) {
@@ -608,18 +612,28 @@ fn counted(name: &str, files: &[String], scrub: &Scrub) -> Row {
 fn files(facts: &Facts, scrub: &Scrub) -> Vec<Row> {
     let client = facts.client.client();
     let (basis, compared) = match (&facts.full, &facts.quick, &facts.sizes) {
-        (Asked::Done(full), ..) => ("파일 내용 비교 (전체)", full),
-        (_, Ok(quick), _) => ("파일 내용 비교 (일부)", quick),
+        (Asked::Done(full), ..) => ("파일 내용 비교(전체)", full),
+        (_, Ok(quick), _) => ("파일 내용 비교(일부)", quick),
         (_, _, Ok(sizes)) => ("파일 크기 비교", sizes),
         // There was no folder to look at.
         (_, _, Err(Unknown::Skipped)) => return vec![Row::of("검사 기준", "미실행")],
         (_, _, Err(why)) => return vec![Row::of("검사 기준", why.label())],
     };
-    // A list other than the one built into the program is said to be one.
+    // A list that was handed in, or that came from the server, is said to be that one. The
+    // program's own list is the one built into it, and what whoever runs the check has
+    // added to that from the patches it applied: of that one nothing is said.
+    let given = if facts.table_given { "지정 목록" } else { "" };
+    // The folder is at a version the list does not reach, by its own marks. What its files
+    // were held against is another version: nothing is said of them.
+    if let Some(at) = beyond_the_list(facts, compared) {
+        return vec![
+            Row::with("검사 기준", &[basis.to_owned(), given.to_owned()]),
+            Row::of("검사 대상 버전", format!("목록 없음 ({})", at.label(client))),
+        ];
+    }
     let list = match compared.against {
         Some((_, Source::Server)) => "서버 목록",
-        _ if facts.table_given => "지정 목록",
-        _ => "",
+        _ => given,
     };
     let against = match (&compared.at, &compared.either[..], &compared.against) {
         (Some(at), _, _) => vec![at.label(client)],
@@ -664,7 +678,7 @@ fn network(facts: &Facts) -> Vec<Row> {
     match &facts.adapters {
         Ok(adapters) if adapters.is_empty() => rows.push(Row::of("연결 방식", "없음")),
         Ok(adapters) => {
-            let kind = |wireless: bool| if wireless { "무선 Wi-Fi" } else { "유선 LAN" };
+            let kind = |wireless: bool| if wireless { "Wi-Fi" } else { "유선 LAN" };
             let kinds: Vec<String> = adapters.iter().map(|adapter| kind(adapter.wireless).to_owned()).collect();
             let unread = || Unknown::NoAnswer.label();
             let speeds: Vec<String> =
@@ -708,7 +722,7 @@ pub fn limit_not_run(limit: &WriteLimit, scrub: &Scrub) -> Option<String> {
             on(&scrub.text(volume), &format!("여유 {}", Unknown::NoAnswer.label()))
         }
         WriteLimit::NoPlace { volume, error: Some(code) } => {
-            on(&scrub.text(volume), &format!("쓰기 실패, 오류 {code}"))
+            on(&scrub.text(volume), &format!("쓰기 실패(오류 {code})"))
         }
         WriteLimit::NoPlace { volume, error: None } => on(&scrub.text(volume), "쓰기 가능한 고정 볼륨 아님"),
         WriteLimit::NoMemory { available: Some(available), wanted } => {
@@ -734,7 +748,7 @@ fn change(landing: &Landing) -> String {
 fn ended(landing: &Landing, scrub: &Scrub) -> Option<String> {
     Some(match (landing.error, landing.halted) {
         (Some(0), _) => "쓰기 실패".to_owned(),
-        (Some(code), _) => format!("쓰기 실패 (오류 {code})"),
+        (Some(code), _) => format!("쓰기 실패(오류 {code})"),
         (None, Some(Halt::Drive)) => "여유 공간 부족".to_owned(),
         // The volume that went down with the writing is named.
         (None, Some(Halt::Elsewhere)) => {
@@ -752,7 +766,7 @@ fn ended(landing: &Landing, scrub: &Scrub) -> Option<String> {
 }
 
 /// The volumes other than the one written to that had less free while a write went on,
-/// each with the most it was down by: `쓰기 중 C: 여유 4 MB 감소`.
+/// each with the most it was down by: `쓰기 중 C: 여유 4MB 감소`.
 fn drained(landing: &Landing, scrub: &Scrub) -> Vec<String> {
     let mut said = Vec::new();
     for (at, volume) in landing.volumes.iter().enumerate().filter(|(_, volume)| !volume.written_to) {
@@ -873,9 +887,10 @@ fn record(facts: &Facts, scrub: &Scrub) -> Vec<Row> {
     let (base, all) = facts.took;
     let time = if all - base >= 0.5 { format!("{} (기본 검사 {})", took(all), took(base)) } else { took(base) };
     let mut rows = vec![Row::of("검사 소요 시간", time)];
-    // Every place files were written to, with their sizes and whether they are gone again.
-    let mut places: Vec<(String, &str, Vec<u64>, bool)> = Vec::new();
-    let mut note = |name: String, what: &'static str, bytes: u64, removed: bool| match places
+    // Every place files were written to, with their sizes and whether they are gone again:
+    // the folder that was made for them, or the install folder they were written into.
+    let mut places: Vec<(String, Option<&str>, Vec<u64>, bool)> = Vec::new();
+    let mut note = |name: String, folder: Option<&'static str>, bytes: u64, removed: bool| match places
         .iter_mut()
         .find(|(known, ..)| *known == name)
     {
@@ -883,27 +898,33 @@ fn record(facts: &Facts, scrub: &Scrub) -> Vec<Row> {
             sizes.push(bytes);
             *gone &= removed;
         }
-        None => places.push((name, what, vec![bytes], removed)),
+        None => places.push((name, folder, vec![bytes], removed)),
     };
     let games = facts.game_drive.as_ref().map(|volume| scrub.text(&volume.letter)).unwrap_or_default();
     for wrote in &facts.wrote {
         match wrote {
             Wrote::ProbeFile { bytes, removed } | Wrote::LimitFiles { bytes, removed } => {
-                note(on(&games, "설치 폴더"), "임시 파일", *bytes, *removed);
+                note(on(&games, "설치 폴더"), None, *bytes, *removed);
             }
             Wrote::OwnFolder { volume, place, bytes, removed, .. } => {
                 let folder = match place {
-                    Place::Temp => "시스템 임시 폴더의 mfp-check-tmp에",
-                    Place::Root | Place::Install => "mfp-check-tmp에",
+                    Place::Temp => "시스템 임시 폴더의 mfp-check-tmp",
+                    Place::Root | Place::Install => "mfp-check-tmp",
                 };
-                note(on(&scrub.text(volume), "임시 폴더"), folder, *bytes, *removed);
+                note(on(&scrub.text(volume), "임시 폴더"), Some(folder), *bytes, *removed);
             }
             Wrote::EmptyFile { .. } | Wrote::Leftovers { .. } | Wrote::Report { .. } => {}
         }
     }
-    for (name, what, sizes, removed) in places {
+    for (name, folder, sizes, removed) in places {
         let sizes: Vec<String> = sizes.into_iter().filter(|bytes| *bytes > 0).map(size).collect();
-        let made = if sizes.is_empty() { format!("{what} 폴더만") } else { format!("{what} {}", sizes.join(" / ")) };
+        // A folder that nothing was written into is named by itself.
+        let made = match (folder, sizes.is_empty()) {
+            (Some(folder), true) => format!("{folder} 폴더만"),
+            (Some(folder), false) => format!("{folder}에 {}", sizes.join(" / ")),
+            (None, true) => "임시 파일".to_owned(),
+            (None, false) => format!("임시 파일 {}", sizes.join(" / ")),
+        };
         rows.push(if removed {
             Row::of(&name, format!("{made} 생성 후 삭제"))
         } else {
@@ -947,7 +968,7 @@ mod tests {
     /// Words that hedge. A report states what was found and holds none of them.
     const HEDGES: [&str; 9] = ["예상", "판단 보류", "보임", "것 같", "수 있", "추정", "아마", "듯", "가능성"];
 
-    /// A tenth of a gigabyte, for figures as a report shows them: `305.2 GB` is 3052 of these.
+    /// A tenth of a gigabyte, for figures as a report shows them: `305.2GB` is 3052 of these.
     fn tenths_of_gb(tenths: u64) -> u64 {
         tenths * GIB / 10 + MIB
     }
@@ -1403,27 +1424,27 @@ mod tests {
 [검사 요약]
 전체 검사 결과    주의
 패치 가능 여부    가능
-패치 공간         충분 (D: 여유 2,563.3 GB · 필요 36.5 GB)
-패치 유지 여부    불가능 (재부팅·로그아웃 시 초기화)
-자리 이동         재패치 필요
+패치 공간         충분 (D: 여유 2,563.3GB · 필요 36.5GB)
+패치 유지 여부    불가 · 재부팅·로그아웃 시 초기화
+자리 이동         다시 패치 필요
 
 [PC 환경]
 사용 장소         PC방
-디스크 유형       노하드 (서버 디스크 방식)
-게임 저장 위치    매장 서버 (네트워크)
+디스크 유형       노하드(서버 디스크 방식)
+게임 저장 위치    매장 서버(네트워크)
 운영체제          Windows 10 Pro (19045) · 64비트
 CPU               Intel Core i5-13400F · 10코어 16스레드
-메모리            15.8 GB
+메모리            15.8GB
 실행 권한         관리자 · UAC 비활성화
 WebView2          150.0.4078.48
 
 [디스크 환경]
 C: 시스템         NetZone NxDDisk · NVMe · NTFS
-                  여유 43.0 / 80.0 GB
+                  여유 43.0GB / 전체 80.0GB
 D: 게임           NetZone NxDDisk · NVMe · NTFS
-                  여유 2,563.3 / 7,451.8 GB
+                  여유 2,563.3GB / 전체 7,451.8GB
 S: 기타           NetZone NxDDisk · NVMe · exFAT
-                  여유 4.0 / 20.0 GB
+                  여유 4.0GB / 전체 20.0GB
 디스크 구성       C:, D:, S: 각각 별도 디스크
 
 [게임 설치 상태]
@@ -1431,7 +1452,7 @@ S: 기타           NetZone NxDDisk · NVMe · exFAT
 설치 경로         D:\Games\Maple
 현재 게임 버전    Ver 1.2.421 마이너버전(4)
 최신 게임 버전    Ver 1.2.421 마이너버전(4)
-설치 용량         63.4 GB
+설치 용량         63.4GB
 전체 파일 개수    1,234개
 
 [게임 파일 검사]
@@ -1444,13 +1465,13 @@ S: 기타           NetZone NxDDisk · NVMe · exFAT
 
 [네트워크 환경]
 연결 방식         유선 LAN
-네트워크 속도     1 Gbps
-다운로드 속도     15 MB/s
-응답 지연 시간    12 ms
+네트워크 속도     1Gbps
+다운로드 속도     15MB/s
+응답 지연 시간    12ms
 
 [성능 측정]
-디스크 읽기 속도  108 MB/s
-반복 읽기 속도    108 MB/s
+디스크 읽기 속도  108MB/s
+반복 읽기 속도    108MB/s
 
 [패치 환경 검사]
 설치 폴더 쓰기    성공
@@ -1477,27 +1498,27 @@ PC 정보 전송      없음";
 [검사 요약]
 전체 검사 결과    주의
 패치 가능 여부    가능
-패치 공간         충분 (G: 여유 305.2 GB · 필요 36.5 GB)
-패치 유지 여부    불가능 (재부팅·로그아웃 시 초기화)
-자리 이동         재패치 필요
+패치 공간         충분 (G: 여유 305.2GB · 필요 36.5GB)
+패치 유지 여부    불가 · 재부팅·로그아웃 시 초기화
+자리 이동         다시 패치 필요
 
 [PC 환경]
 사용 장소         PC방
-디스크 유형       노하드 (서버 디스크 방식)
-게임 저장 위치    매장 서버 (네트워크)
+디스크 유형       노하드(서버 디스크 방식)
+게임 저장 위치    매장 서버(네트워크)
 운영체제          Windows 10 Pro (19045) · 64비트
 CPU               Intel Core i5-12400F · 6코어 12스레드
-메모리            31.8 GB
+메모리            31.8GB
 실행 권한         관리자 · UAC 비활성화
 WebView2          158.0.4370.33
 
 [디스크 환경]
 C: 시스템         NSM 22H2-H610 232GB · Fibre Channel · NTFS
-                  여유 154.0 / 200.0 GB
+                  여유 154.0GB / 전체 200.0GB
 G: 게임           NSM Logical_G 3722GB · Fibre Channel · NTFS
-                  여유 305.2 / 3,722.7 GB
+                  여유 305.2GB / 전체 3,722.7GB
 D: 기타           NSM 22H2-H610 232GB · Fibre Channel · NTFS
-                  여유 32.8 / 32.9 GB
+                  여유 32.8GB / 전체 32.9GB
 디스크 구성       C:, D: 같은 디스크 · G: 별도 디스크
 
 [게임 설치 상태]
@@ -1505,52 +1526,52 @@ D: 기타           NSM 22H2-H610 232GB · Fibre Channel · NTFS
 설치 경로         G:\Gamez\Maple
 현재 게임 버전    Ver 1.2.421 마이너버전(4)
 최신 게임 버전    Ver 1.2.421 마이너버전(4)
-설치 용량         63.4 GB
+설치 용량         63.4GB
 전체 파일 개수    1,225개
 
 [게임 파일 검사]
-검사 기준         파일 내용 비교 (전체)
+검사 기준         파일 내용 비교(전체)
 검사 대상 버전    Ver 1.2.421 마이너버전(4)
 정상 파일         1,212개
 변경 파일         없음
 누락 파일         없음
 검사 제외 파일    13개
-검사 시간         9분 46초 · 63.3 GB
+검사 시간         9분 46초 · 63.3GB
 
 [네트워크 환경]
 연결 방식         유선 LAN
-네트워크 속도     1 Gbps
-다운로드 속도     37 MB/s
-응답 지연 시간    4.7 ms
+네트워크 속도     1Gbps
+다운로드 속도     37MB/s
+응답 지연 시간    4.7ms
 
 [성능 측정]
-디스크 읽기 속도  106 MB/s
-반복 읽기 속도    104 MB/s
+디스크 읽기 속도  106MB/s
+반복 읽기 속도    104MB/s
 
 [패치 환경 검사]
 설치 폴더 쓰기    성공
 임시 파일 삭제    성공
 잔여 파일         없음
-G: 쓰기 검사      1.0 GB · 199 MB/s (처음 1,799 → 끝 105)
-C: 쓰기 검사      1.0 GB · 114 MB/s
-D: 쓰기 검사      1.0 GB · 112 MB/s
-한도 검사         G: 4.0 GB · 138 MB/s (처음 1,291 → 끝 107)
-                  4.0 GB에서 중단 · 속도 급감
-메모리 변화       쓰기 중 최대 183 MB 감소
+G: 쓰기 검사      1.0GB · 199MB/s (처음 1,799 → 끝 105)
+C: 쓰기 검사      1.0GB · 114MB/s
+D: 쓰기 검사      1.0GB · 112MB/s
+한도 검사         G: 4.0GB · 138MB/s (처음 1,291 → 끝 107)
+                  4.0GB에서 중단 · 속도 급감
+메모리 변화       쓰기 중 최대 183MB 감소
 
 [환경 분석]
 PC 유형 근거      Fibre Channel 디스크 · NSM 디스크 · PicaigreenClient.exe,
                   PicaVncSvc.exe, pmclient.exe · iScsiPrt
 읽기 속도 분석    네트워크 전송 속도와 유사한 읽기 패턴
 패치 판정 근거    쓰기 후반 속도가 네트워크 전송 속도와 유사
-                  쓰기 중 메모리 162 MB 감소 · 한도 검사 4.0 GB에서 중단
+                  쓰기 중 메모리 162MB 감소 · 한도 검사 4.0GB에서 중단
 유지 판정 근거    노하드 좌석은 재부팅·로그아웃 시 변경 내용 초기화
 
 [검사 기록]
 검사 소요 시간    12분 51초 (기본 검사 4.7초)
-G: 설치 폴더      임시 파일 1.0 GB / 4.0 GB 생성 후 삭제
-C: 임시 폴더      mfp-check-tmp에 1.0 GB 생성 후 삭제
-D: 임시 폴더      mfp-check-tmp에 1.0 GB 생성 후 삭제
+G: 설치 폴더      임시 파일 1.0GB / 4.0GB 생성 후 삭제
+C: 임시 폴더      mfp-check-tmp에 1.0GB 생성 후 삭제
+D: 임시 폴더      mfp-check-tmp에 1.0GB 생성 후 삭제
 PC 정보 전송      없음";
         let first = format!("Maple Fast Patch 검사 {} · 2026.11.26 23:49", env!("CARGO_PKG_VERSION"));
         assert_eq!(sample("report-seat-full.txt"), format!("{first}\n{rest}"));
@@ -1564,7 +1585,7 @@ PC 정보 전송      없음";
 [검사 요약]
 전체 검사 결과    정상
 패치 가능 여부    가능
-패치 공간         충분 (D: 여유 200.0 GB · 필요 36.5 GB)
+패치 공간         충분 (D: 여유 200.0GB · 필요 36.5GB)
 패치 유지 여부    가능
 
 [PC 환경]
@@ -1573,15 +1594,15 @@ PC 정보 전송      없음";
 게임 저장 위치    이 PC의 디스크
 운영체제          Windows 11 Pro (26200) · 64비트
 CPU               Intel Core i7-11800H · 8코어 16스레드
-메모리            15.8 GB
+메모리            15.8GB
 실행 권한         일반 사용자 · UAC 활성화
 WebView2          158.0.4370.33
 
 [디스크 환경]
 C: 시스템         Micron MTFDKBA512TFH · NVMe · NTFS
-                  여유 79.4 / 475.6 GB
+                  여유 79.4GB / 전체 475.6GB
 D: 게임           Samsung SSD 980 1TB · NVMe · NTFS
-                  여유 200.0 / 931.5 GB
+                  여유 200.0GB / 전체 931.5GB
 디스크 구성       C:, D: 각각 별도 디스크
 
 [게임 설치 상태]
@@ -1589,7 +1610,7 @@ D: 게임           Samsung SSD 980 1TB · NVMe · NTFS
 설치 경로         D:\Games\Maple
 현재 게임 버전    Ver 1.2.421 마이너버전(4)
 최신 게임 버전    Ver 1.2.421 마이너버전(4)
-설치 용량         63.4 GB
+설치 용량         63.4GB
 전체 파일 개수    1,225개
 
 [게임 파일 검사]
@@ -1601,14 +1622,14 @@ D: 게임           Samsung SSD 980 1TB · NVMe · NTFS
 검사 제외 파일    13개
 
 [네트워크 환경]
-연결 방식         무선 Wi-Fi
-네트워크 속도     2.4 Gbps
+연결 방식         Wi-Fi
+네트워크 속도     2.4Gbps
 다운로드 속도     미측정
 응답 지연 시간    미측정
 
 [성능 측정]
-디스크 읽기 속도  2,150 MB/s
-반복 읽기 속도    2,230 MB/s
+디스크 읽기 속도  2,150MB/s
+반복 읽기 속도    2,230MB/s
 
 [패치 환경 검사]
 설치 폴더 쓰기    성공
@@ -1617,7 +1638,7 @@ D: 게임           Samsung SSD 980 1TB · NVMe · NTFS
 
 [환경 분석]
 PC 유형 근거      이 PC의 NVMe 디스크에 설치
-패치 판정 근거    D: 여유 200.0 GB · 설치 폴더 쓰기 성공
+패치 판정 근거    D: 여유 200.0GB · 설치 폴더 쓰기 성공
 유지 판정 근거    노하드·복구 프로그램 없음
 
 [검사 기록]
@@ -1637,7 +1658,7 @@ PC 정보 전송      없음";
             .collect();
         assert_eq!(
             network,
-            ["연결 방식: 무선 Wi-Fi", "네트워크 속도: 2.4 Gbps", "다운로드 속도: 42 MB/s", "응답 지연 시간: 8.3 ms"]
+            ["연결 방식: Wi-Fi", "네트워크 속도: 2.4Gbps", "다운로드 속도: 42MB/s", "응답 지연 시간: 8.3ms"]
         );
         let untimed = sample("report-home.txt");
         let other: Vec<(&str, &str)> =
@@ -1645,8 +1666,8 @@ PC 정보 전송      없음";
         assert_eq!(
             other,
             [
-                ("다운로드 속도     42 MB/s", "다운로드 속도     미측정"),
-                ("응답 지연 시간    8.3 ms", "응답 지연 시간    미측정")
+                ("다운로드 속도     42MB/s", "다운로드 속도     미측정"),
+                ("응답 지연 시간    8.3ms", "응답 지연 시간    미측정")
             ]
         );
         assert_eq!(report.lines().count(), untimed.lines().count());
@@ -1660,8 +1681,8 @@ PC 정보 전송      없음";
 
 [검사 요약]
 전체 검사 결과    패치 불가
-패치 가능 여부    불가능 (게임 파일 없음(3개))
-패치 공간         충분 (D: 여유 200.0 GB · 필요 36.5 GB)
+패치 가능 여부    불가 · 게임 파일 3개 누락
+패치 공간         충분 (D: 여유 200.0GB · 필요 36.5GB)
 패치 유지 여부    가능
 
 [PC 환경]
@@ -1670,15 +1691,15 @@ PC 정보 전송      없음";
 게임 저장 위치    이 PC의 디스크
 운영체제          Windows 11 Pro (26200) · 64비트
 CPU               Intel Core i7-11800H · 8코어 16스레드
-메모리            15.8 GB
+메모리            15.8GB
 실행 권한         일반 사용자 · UAC 활성화
 WebView2          158.0.4370.33
 
 [디스크 환경]
 C: 시스템         Micron MTFDKBA512TFH · NVMe · NTFS
-                  여유 79.4 / 475.6 GB
+                  여유 79.4GB / 전체 475.6GB
 D: 게임           Samsung SSD 980 1TB · NVMe · NTFS
-                  여유 200.0 / 931.5 GB
+                  여유 200.0GB / 전체 931.5GB
 디스크 구성       C:, D: 각각 별도 디스크
 
 [게임 설치 상태]
@@ -1686,7 +1707,7 @@ D: 게임           Samsung SSD 980 1TB · NVMe · NTFS
 설치 경로         D:\Games\Maple
 현재 게임 버전    Ver 1.2.421 마이너버전(4)
 최신 게임 버전    Ver 1.2.421 마이너버전(4)
-설치 용량         62.9 GB
+설치 용량         62.9GB
 전체 파일 개수    1,222개
 
 [게임 파일 검사]
@@ -1700,14 +1721,14 @@ D: 게임           Samsung SSD 980 1TB · NVMe · NTFS
 검사 제외 파일    13개
 
 [네트워크 환경]
-연결 방식         무선 Wi-Fi
-네트워크 속도     2.4 Gbps
+연결 방식         Wi-Fi
+네트워크 속도     2.4Gbps
 다운로드 속도     미측정
 응답 지연 시간    미측정
 
 [성능 측정]
-디스크 읽기 속도  2,150 MB/s
-반복 읽기 속도    2,230 MB/s
+디스크 읽기 속도  2,150MB/s
+반복 읽기 속도    2,230MB/s
 
 [패치 환경 검사]
 설치 폴더 쓰기    성공
@@ -1789,7 +1810,7 @@ PC 정보 전송      없음";
             [
                 "전체 검사 결과: 정상",
                 "패치 가능 여부: 가능",
-                "패치 공간: 충분 (D: 여유 200.0 GB · 필요 36.5 GB)",
+                "패치 공간: 충분 (D: 여유 200.0GB · 필요 36.5GB)",
                 "패치 유지 여부: 가능",
             ]
         );
@@ -1806,15 +1827,15 @@ PC 정보 전송      없음";
             [
                 "전체 검사 결과: 주의",
                 "패치 가능 여부: 즉시 패치로 가능",
-                "패치 공간: 부족 (D: 여유 20.0 GB · 필요 35.5 GB)"
+                "패치 공간: 부족 (D: 여유 20.0GB · 필요 35.5GB)"
             ]
         );
         assert_eq!(
             summary(&tight(50, room))[..3],
             [
                 "전체 검사 결과: 패치 불가",
-                "패치 가능 여부: 불가능 (여유 공간 부족(5 GB))",
-                "패치 공간: 부족 (D: 여유 5.0 GB · 필요 35.5 GB)"
+                "패치 가능 여부: 불가 · 여유 공간 부족(5GB)",
+                "패치 공간: 부족 (D: 여유 5.0GB · 필요 35.5GB)"
             ]
         );
         assert_eq!(
@@ -1822,7 +1843,7 @@ PC 정보 전송      없음";
             [
                 "전체 검사 결과: 확인 불가",
                 "패치 가능 여부: 확인 불가",
-                "패치 공간: 부족 (D: 여유 20.0 GB · 필요 36.5 GB)"
+                "패치 공간: 부족 (D: 여유 20.0GB · 필요 36.5GB)"
             ]
         );
         // A disk that a program puts back: the patch goes through, and nothing says
@@ -1833,10 +1854,7 @@ PC 정보 전송      없음";
         assert_eq!(summary(&restored)[3], "패치 유지 여부: 확인 불가");
         // A folder that takes no write, and no folder at all: no room is said without one.
         let refused = Facts { write_test: WriteTest::Failed(Some(5)), ..home() };
-        assert_eq!(
-            summary(&refused)[..2],
-            ["전체 검사 결과: 패치 불가", "패치 가능 여부: 불가능 (설치 폴더에 쓸 수 없음)"]
-        );
+        assert_eq!(summary(&refused)[..2], ["전체 검사 결과: 패치 불가", "패치 가능 여부: 불가 · 설치 폴더 쓰기 실패"]);
         assert_eq!(
             summary(&locked_down()),
             ["전체 검사 결과: 확인 불가", "패치 가능 여부: 확인 불가", "패치 유지 여부: 확인 불가"]
@@ -1868,8 +1886,8 @@ PC 정보 전송      없음";
             ("게임 설치 상태", "설치 경로", "없음"),
             ("게임 파일 검사", "검사 기준", "미실행"),
             ("네트워크 환경", "연결 방식", "확인 실패 (오류 1168)"),
-            ("네트워크 환경", "다운로드 속도", "확인 실패 (연결 실패)"),
-            ("네트워크 환경", "응답 지연 시간", "확인 실패 (연결 실패)"),
+            ("네트워크 환경", "다운로드 속도", "서버 연결 실패"),
+            ("네트워크 환경", "응답 지연 시간", "서버 연결 실패"),
             ("성능 측정", "디스크 읽기 속도", "미측정"),
             ("패치 환경 검사", "설치 폴더 쓰기", "미실행"),
             ("패치 환경 검사", "잔여 파일", "없음"),
@@ -1898,7 +1916,7 @@ PC 정보 전송      없음";
         let report = checked(&Facts { game_drive: Ok(half), ..home() }, &nobody(), &Head::Check);
         assert_eq!(
             said(&report, "디스크 환경", "D: 게임").unwrap(),
-            "연결 방식 확인 실패 (오류 1) · NTFS · 이동식 드라이브|읽기 전용|여유 확인 실패 (오류 5) / 953.0 GB"
+            "연결 방식 확인 실패 (오류 1) · NTFS · 이동식 드라이브|읽기 전용|여유 확인 실패 (오류 5) / 전체 953.0GB"
         );
         assert_eq!(said(&report, "디스크 환경", "디스크 구성").unwrap(), "확인 실패");
         assert_eq!(said(&report, "검사 요약", "패치 공간"), None);
@@ -1947,7 +1965,7 @@ PC 정보 전송      없음";
         let report = checked(&facts, &nobody(), &Head::Check);
         let found = rows(&report, "게임 파일 검사");
         let row = |name: &str| found.iter().find(|(row, _)| row == name).map(|(_, lines)| lines.clone()).unwrap();
-        assert_eq!(row("검사 기준"), ["파일 내용 비교 (일부)"]);
+        assert_eq!(row("검사 기준"), ["파일 내용 비교(일부)"]);
         assert_eq!(row("검사 대상 버전"), ["Ver 1.2.421 마이너버전(4) · 일치 버전 없음"]);
         assert_eq!(row("정상 파일"), ["5개"]);
         assert_eq!(row("변경 파일"), ["2개", "Canvas.dll, MapleStory.exe"]);
@@ -1961,13 +1979,13 @@ PC 정보 전송      없음";
         // Files that could not be read, with the error numbers they failed with.
         assert_eq!(row("읽기 실패 파일"), ["3개 (오류 5, 32)", "a.wz, b.wz, c.wz"]);
         assert_eq!(row("검사 제외 파일"), ["13개"]);
-        assert_eq!(row("검사 시간"), ["12초 · 3.0 GB"]);
+        assert_eq!(row("검사 시간"), ["12초 · 3.0GB"]);
         // The partial comparison says how many it read, and one that was stopped says so.
         let partly = Tally { same: 750, same_length: 222, unread: 240, ..Tally::default() };
         let stopped = Comparison { cut_short: true, ..by_content(partly, tenths_of_gb(58), 45.0) };
         let report = checked(&Facts { quick: Ok(stopped), ..home() }, &nobody(), &Head::Check);
         assert_eq!(said(&report, "게임 파일 검사", "정상 파일").unwrap(), "1,212개 (내용 750개 · 크기만 462개)");
-        assert_eq!(said(&report, "게임 파일 검사", "검사 시간").unwrap(), "45초 · 5.8 GB · 중단됨");
+        assert_eq!(said(&report, "게임 파일 검사", "검사 시간").unwrap(), "45초 · 5.8GB · 중단됨");
         assert_eq!(said(&report, "게임 파일 검사", "변경 파일").unwrap(), "없음");
         // The verdict does not go by a comparison that was stopped, and neither does the
         // version that is said to be installed.
@@ -1986,6 +2004,153 @@ PC 정보 전송      없음";
         assert_eq!(said(&report, "게임 설치 상태", "현재 게임 버전").unwrap(), either);
         let report = checked(&Facts { table_given: true, ..home() }, &nobody(), &Head::Check);
         assert_eq!(said(&report, "게임 파일 검사", "검사 기준").unwrap(), "파일 크기 비교 · 지정 목록");
+    }
+
+    /// The group of the game's files in the report of `facts`, as the app shows it.
+    fn files_group(facts: &Facts) -> String {
+        let report = checked(facts, &nobody(), &Head::App("0.1.0".to_owned()));
+        let from = report.lines().skip_while(|line| *line != "[게임 파일 검사]");
+        from.take_while(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The answer about the patch as a page shows it, and the facts the report gives for it.
+    fn patch_answer(facts: &Facts) -> (&'static str, String, Vec<String>) {
+        let verdict = verdict_of(facts, &nobody());
+        (verdict.patch_plain.answer, verdict.patch_plain.reason, verdict.patch_grounds)
+    }
+
+    /// A list that grows is about three folders, and each is said as what it is: one at a
+    /// version the list has learnt since the program was built, one at a version the list
+    /// does not reach, and one that is broken at the newest version the list knows.
+    #[test]
+    fn version_the_list_has_learnt_one_it_does_not_reach_and_a_broken_folder_are_told_apart() {
+        let next = State { version: 422, minor: 1 };
+        let server_has = |newest: State| Ok(Shelf { newest, ..home().shelf.unwrap() });
+        let game = |log: &str| {
+            let file_version = Err(Unknown::Windows(1812));
+            Some(Game { file_version, patcher_log: Some(log.to_owned()), ..home().game.unwrap() })
+        };
+        let enough = ("가능", "여유 공간 충분(200GB)".to_owned(), named(&["D: 여유 200.0GB", "설치 폴더 쓰기 성공"]));
+
+        // The app applied the patch to 1.2.422 and added it to its list. The folder holds
+        // what the list says of that version, and nothing says whose list it is.
+        let learnt = Facts {
+            tables: [next, home().tables[1]],
+            sizes: Ok(Comparison { at: Some(next), against: Some((next, Source::Table)), ..by_size(13) }),
+            shelf: server_has(next),
+            game: game("00421_04"),
+            ..home()
+        };
+        assert_eq!(
+            files_group(&learnt),
+            "[게임 파일 검사]\n\
+             검사 기준         파일 크기 비교\n\
+             검사 대상 버전    Ver 1.2.422\n\
+             정상 파일         1,212개\n\
+             변경 파일         없음\n\
+             누락 파일         없음\n\
+             검사 제외 파일    13개"
+        );
+        assert_eq!(patch_answer(&learnt), enough);
+
+        // The game's own launcher brought the game to 1.2.422, and the list ends at 1.2.421
+        // (4). Hundreds of files are other files than that version's, and that says nothing:
+        // the list has none for the version the folder is at. No row counts files.
+        let other: Vec<String> = (0..812).map(|at| format!(r"Data\Map\Map_{at:03}.wz")).collect();
+        let off = Tally {
+            same_length: 205,
+            unread: 195,
+            differs: other,
+            missing: named(&["Canvas.dll"]),
+            ..Tally::default()
+        };
+        let beyond = |log: &str, newest: State| Facts {
+            game: game(log),
+            shelf: server_has(newest),
+            sizes: Ok(Comparison { at: None, tally: off.clone(), ..by_size(40) }),
+            ..home()
+        };
+        let newer = beyond("00422_01", next);
+        assert_eq!(
+            files_group(&newer),
+            "[게임 파일 검사]\n\
+             검사 기준         파일 크기 비교\n\
+             검사 대상 버전    목록 없음 (Ver 1.2.422)"
+        );
+        // What is said of the patch goes by the room and the folder, as with no list at all.
+        assert_eq!(patch_answer(&newer), enough);
+        let report = checked(&newer, &nobody(), &Head::Check);
+        assert_eq!(said(&report, "검사 요약", "전체 검사 결과").unwrap(), "정상");
+        assert_eq!(said(&report, "검사 요약", "패치 가능 여부").unwrap(), "가능");
+        assert_eq!(said(&report, "게임 설치 상태", "현재 게임 버전").unwrap(), "Ver 1.2.422");
+        assert!(!report.contains("일치 버전 없음") && !report.contains("Map_000"), "{report}");
+        // A minor version is named with the version, and the files that were read say as
+        // little as those that were not: no row counts them, or the time it took.
+        let minor = State { version: 422, minor: 3 };
+        let read = Facts {
+            quick: Ok(Comparison { at: None, ..by_content(off.clone(), GIB, 9.0) }),
+            ..beyond("00422_03", minor)
+        };
+        assert_eq!(
+            files_group(&read),
+            "[게임 파일 검사]\n\
+             검사 기준         파일 내용 비교(일부)\n\
+             검사 대상 버전    목록 없음 (Ver 1.2.422 마이너버전(3))"
+        );
+        // A list that was handed in is said to be that one, also where it does not reach.
+        // What the server's patches start from is no list of the version either.
+        assert_eq!(
+            said(
+                &checked(&Facts { table_given: true, ..beyond("00422_01", next) }, &nobody(), &Head::Check),
+                "게임 파일 검사",
+                "검사 기준"
+            )
+            .unwrap(),
+            "파일 크기 비교 · 지정 목록"
+        );
+        let mut from_the_server = beyond("00422_03", minor);
+        from_the_server.sizes.as_mut().unwrap().against = Some((State { version: 422, minor: 2 }, Source::Server));
+        assert_eq!(
+            said(&checked(&from_the_server, &nobody(), &Head::Check), "게임 파일 검사", "검사 기준").unwrap(),
+            "파일 크기 비교"
+        );
+
+        // The folder says it is at 1.2.421 (4), which the list knows, and three of that
+        // version's files are gone: they are named, and the patch does not go through.
+        let broken = home_with_files_missing();
+        assert_eq!(
+            files_group(&broken),
+            "[게임 파일 검사]\n\
+             검사 기준         파일 크기 비교\n\
+             검사 대상 버전    Ver 1.2.421 마이너버전(4) · 일치 버전 없음\n\
+             정상 파일         1,209개\n\
+             변경 파일         없음\n\
+             누락 파일         3개\n\
+             \x20                 Data\\Map\\Map001\\Map001_000.wz,\n\
+             \x20                 Data\\Map\\Map001\\Map001_001.wz, Data\\Sound\\Sound_012.wz\n\
+             검사 제외 파일    13개"
+        );
+        assert_eq!(patch_answer(&broken), ("불가", "게임 파일 3개 누락".to_owned(), named(&["게임 파일 3개 누락"])));
+        // So it is while the server has a newer version that the folder does not say it
+        // is at: the files are named as before, and the answer is the one it was.
+        let behind = Facts { shelf: server_has(next), ..home_with_files_missing() };
+        assert_eq!(files_group(&behind), files_group(&broken));
+        assert_eq!(
+            patch_answer(&behind),
+            (
+                "확인 불가",
+                "일치하는 게임 버전 없음".to_owned(),
+                named(&["게임 파일 3개 누락", "최신 버전(Ver 1.2.422)의 서버 파일 목록 없음"])
+            )
+        );
+
+        // The other two answers are of the PC, and the same whatever the files are.
+        for facts in [&learnt, &newer, &broken, &behind] {
+            let verdict = verdict_of(facts, &nobody());
+            let [kind, _, kept] = verdict.plain().map(|plain| (plain.name, plain.answer, plain.reason.as_str()));
+            assert_eq!(kind, ("PC 종류", "일반 PC", "게임이 이 PC의 디스크에 설치됨"));
+            assert_eq!(kept, ("재부팅 후", "패치 유지", "이 PC의 디스크에 저장됨"));
+        }
     }
 
     #[test]
@@ -2028,11 +2193,11 @@ PC 정보 전송      없음";
             let report = checked(&Facts { shelf, ..seat_by_default() }, &nobody(), &Head::Check);
             ["다운로드 속도", "응답 지연 시간"].map(|name| said(&report, "네트워크 환경", name).unwrap())
         };
-        assert_eq!(network(Ok(shelf(15.0, 12.4))), ["15 MB/s", "12 ms"]);
-        assert_eq!(network(Ok(shelf(4.26, 3.42))), ["4.3 MB/s", "3.4 ms"]);
+        assert_eq!(network(Ok(shelf(15.0, 12.4))), ["15MB/s", "12ms"]);
+        assert_eq!(network(Ok(shelf(4.26, 3.42))), ["4.3MB/s", "3.4ms"]);
         // No connection opened, while the files came: the one is said without the other.
         let unreached = Shelf { round_trip: Err(Unknown::NoConnection), ..shelf(15.0, 0.0) };
-        assert_eq!(network(Ok(unreached)), ["15 MB/s", "확인 실패 (연결 실패)"]);
+        assert_eq!(network(Ok(unreached)), ["15MB/s", "서버 연결 실패"]);
         // The check was told what the server has and asked nothing, or was told not to
         // ask: neither was measured, and that is no failure.
         let told = Shelf { sample: Err(Unknown::Skipped), round_trip: Err(Unknown::Skipped), ..shelf(1.0, 1.0) };
@@ -2048,8 +2213,8 @@ PC 정보 전송      없음";
             Adapter { model: String::new(), wireless: true, speed: None },
         ];
         let report = checked(&Facts { adapters: Ok(both), ..home() }, &nobody(), &Head::Check);
-        assert_eq!(said(&report, "네트워크 환경", "연결 방식").unwrap(), "유선 LAN · 무선 Wi-Fi");
-        assert_eq!(said(&report, "네트워크 환경", "네트워크 속도").unwrap(), "2.5 Gbps · 확인 실패");
+        assert_eq!(said(&report, "네트워크 환경", "연결 방식").unwrap(), "유선 LAN · Wi-Fi");
+        assert_eq!(said(&report, "네트워크 환경", "네트워크 속도").unwrap(), "2.5Gbps · 확인 실패");
         let report = checked(&Facts { adapters: Ok(Vec::new()), ..home() }, &nobody(), &Head::Check);
         assert_eq!(said(&report, "네트워크 환경", "연결 방식").unwrap(), "없음");
         assert_eq!(said(&report, "네트워크 환경", "네트워크 속도"), None);
@@ -2071,10 +2236,10 @@ PC 정보 전송      없음";
             said(&report, "패치 환경 검사", "한도 검사").unwrap()
         };
         // Ended by the user, on an error, and by the test itself for each of its reasons.
-        assert_eq!(limit(whole(12)), "D: 12.0 GB · 410 MB/s|12.0 GB에서 중단 · 사용자 중단");
+        assert_eq!(limit(whole(12)), "D: 12.0GB · 410MB/s|12.0GB에서 중단 · 사용자 중단");
         assert_eq!(
             limit(Landing { error: Some(112), ..whole(21) }),
-            "D: 21.0 GB · 410 MB/s|21.0 GB에서 중단 · 쓰기 실패 (오류 112)"
+            "D: 21.0GB · 410MB/s|21.0GB에서 중단 · 쓰기 실패(오류 112)"
         );
         for (halt, why) in [
             (Halt::Drive, "여유 공간 부족"),
@@ -2083,19 +2248,16 @@ PC 정보 전송      없음";
             (Halt::TimedOut, "시간 초과"),
         ] {
             let said = limit(Landing { halted: Some(halt), ..whole(16) });
-            assert_eq!(said, format!("D: 16.0 GB · 410 MB/s|16.0 GB에서 중단 · {why}"));
+            assert_eq!(said, format!("D: 16.0GB · 410MB/s|16.0GB에서 중단 · {why}"));
         }
         // Another volume went down with what was written: it is named twice over, as why
         // the test ended and with how much it lost.
         let mut elsewhere = Landing { halted: Some(Halt::Elsewhere), ..whole(28) };
         elsewhere.volumes[0].after_write = Some(126 * GIB);
-        assert_eq!(
-            limit(elsewhere),
-            "D: 28.0 GB · 410 MB/s|28.0 GB에서 중단 · C: 여유 부족|쓰기 중 C: 여유 28.0 GB 감소"
-        );
+        assert_eq!(limit(elsewhere), "D: 28.0GB · 410MB/s|28.0GB에서 중단 · C: 여유 부족|쓰기 중 C: 여유 28.0GB 감소");
         // All of it written: nothing under the figures.
         let all = Landing { wanted: 4 * GIB, ..whole(4) };
-        assert_eq!(limit(all), "D: 4.0 GB · 410 MB/s");
+        assert_eq!(limit(all), "D: 4.0GB · 410MB/s");
         let nothing = Landing { written: 0, halted: Some(Halt::Drive), steps: Vec::new(), ..whole(1) };
         assert_eq!(limit(nothing), "D: 쓰지 않음 · 여유 공간 부족");
 
@@ -2110,13 +2272,13 @@ PC 정보 전송      없음";
             writes: ROOM_NEEDED,
             floor: 4 * GIB,
         };
-        assert_eq!(refused(no_room(Some(30))).unwrap(), "미실행 (G: 여유 30.0 GB / 필요 40.5 GB)");
+        assert_eq!(refused(no_room(Some(30))).unwrap(), "미실행 (G: 여유 30.0GB / 필요 40.5GB)");
         assert_eq!(refused(no_room(None)).unwrap(), "미실행 (G: 여유 확인 실패)");
         let no_memory = |available: Option<u64>| WriteLimit::NoMemory { available, wanted: 6 * GIB };
-        assert_eq!(refused(no_memory(Some(9 * GIB / 2))).unwrap(), "미실행 (메모리 4.5 GB / 필요 6.0 GB)");
+        assert_eq!(refused(no_memory(Some(9 * GIB / 2))).unwrap(), "미실행 (메모리 4.5GB / 필요 6.0GB)");
         assert_eq!(refused(no_memory(None)).unwrap(), "미실행 (메모리 확인 실패)");
         let no_place = |error: Option<i32>| WriteLimit::NoPlace { volume: "E:".to_owned(), error };
-        assert_eq!(refused(no_place(Some(19))).unwrap(), "미실행 (E: 쓰기 실패, 오류 19)");
+        assert_eq!(refused(no_place(Some(19))).unwrap(), "미실행 (E: 쓰기 실패(오류 19))");
         assert_eq!(refused(no_place(None)).unwrap(), "미실행 (E: 쓰기 가능한 고정 볼륨 아님)");
         assert_eq!((refused(WriteLimit::Declined), refused(WriteLimit::NotPossible)), (None, None));
 
@@ -2156,18 +2318,23 @@ PC 정보 전송      없음";
                 "잔여 파일",
                 "이전 검사의 임시 파일 1개 · .mfp-check-*.tmp (설치 폴더)|mfp-check-tmp (C:)",
             ),
-            ("패치 환경 검사", "D: 쓰기 검사", "1.0 GB · 410 MB/s"),
+            ("패치 환경 검사", "D: 쓰기 검사", "1.0GB · 410MB/s"),
             ("패치 환경 검사", "E: 쓰기 검사", "실패 (오류 19)"),
             ("패치 환경 검사", "F: 쓰기 검사", "실패"),
             ("패치 환경 검사", "메모리 변화", "쓰기 중 감소 없음"),
             ("검사 기록", "검사 소요 시간", "31초 (기본 검사 5.2초)"),
-            ("검사 기록", "D: 설치 폴더", "임시 파일 1.0 GB 생성 · 삭제 실패"),
-            ("검사 기록", "C: 임시 폴더", "시스템 임시 폴더의 mfp-check-tmp에 1.0 GB 생성 · 삭제 실패"),
+            ("검사 기록", "D: 설치 폴더", "임시 파일 1.0GB 생성 · 삭제 실패"),
+            ("검사 기록", "C: 임시 폴더", "시스템 임시 폴더의 mfp-check-tmp에 1.0GB 생성 · 삭제 실패"),
             ("검사 기록", "이전 검사 파일", "2개 삭제 · 1개 삭제 실패"),
             ("검사 기록", "검사 결과 저장", "실행 파일 폴더의 mfp-check-20261127-0119.txt"),
         ] {
             assert_eq!(said(&report, title, name).as_deref(), Some(expected), "{title} / {name} in\n{report}");
         }
+        // A folder that nothing was written into is named by itself.
+        let empty =
+            Wrote::OwnFolder { volume: "E:".to_owned(), place: Place::Root, bytes: 0, limit: true, removed: true };
+        let report = checked(&Facts { wrote: vec![empty], ..home() }, &nobody(), &Head::Check);
+        assert_eq!(said(&report, "검사 기록", "E: 임시 폴더").unwrap(), "mfp-check-tmp 폴더만 생성 후 삭제");
         // The folder took no empty file: nothing was there to take away.
         let report = checked(&Facts { write_test: WriteTest::Failed(Some(5)), ..home() }, &nobody(), &Head::Check);
         assert_eq!(said(&report, "패치 환경 검사", "설치 폴더 쓰기").unwrap(), "실패 (오류 5)");
@@ -2329,10 +2496,10 @@ PC 정보 전송      없음";
         assert_eq!(said(first, "게임 파일 검사", "누락 파일").unwrap(), r"1개|Data\***.wz");
         assert_eq!(said(first, "게임 파일 검사", "읽기 실패 파일").unwrap(), r"1개 (오류 5)|***\*.*.*.*.wz");
         assert!(said(first, "게임 설치 상태", "패치 기록 버전").unwrap().starts_with("log *** ***"), "{first}");
-        assert!(said(first, "패치 환경 검사", "한도 검사").unwrap().contains(r"쓰기 중 \\***\*** 여유 2.0 GB 감소"));
+        assert!(said(first, "패치 환경 검사", "한도 검사").unwrap().contains(r"쓰기 중 \\***\*** 여유 2.0GB 감소"));
         assert!(said(first, "패치 환경 검사", "잔여 파일").unwrap().contains(r"mfp-check-tmp (\\***\***3)"), "{first}");
         assert!(said(first, "환경 분석", "PC 유형 근거").unwrap().contains("***-pfgame.exe, ***pfgame.sys"), "{first}");
-        assert!(reports[7].contains(r"미실행 (\\***\*** 여유 1.0 GB / 필요 3.0 GB)"), "{}", reports[7]);
+        assert!(reports[7].contains(r"미실행 (\\***\*** 여유 1.0GB / 필요 3.0GB)"), "{}", reports[7]);
     }
 
     #[test]
@@ -2365,7 +2532,7 @@ PC 정보 전송      없음";
             let report = checked(facts, &nobody(), &Head::Check);
             ["사용 장소", "디스크 유형", "게임 저장 위치"].map(|name| said(&report, "PC 환경", name).unwrap())
         };
-        assert_eq!(place(&seat_by_default()), ["PC방", "노하드 (서버 디스크 방식)", "매장 서버 (네트워크)"]);
+        assert_eq!(place(&seat_by_default()), ["PC방", "노하드(서버 디스크 방식)", "매장 서버(네트워크)"]);
         assert_eq!(place(&home()), ["일반 PC", "PC 내장 디스크", "이 PC의 디스크"]);
         let with = |programs: Programs| Facts { programs: Ok(programs), ..home() };
         // A disk that is put back, at home and in a shop.
@@ -2452,7 +2619,7 @@ PC 정보 전송      없음";
             rows(&report, "디스크 환경"),
             [(
                 "C: 시스템·게임".to_owned(),
-                named(&["SAMSUNG MZVL21T0HCLR-00BL2 · NVMe · NTFS", "여유 211.0 / 953.0 GB"])
+                named(&["SAMSUNG MZVL21T0HCLR-00BL2 · NVMe · NTFS", "여유 211.0GB / 전체 953.0GB"])
             )]
         );
     }

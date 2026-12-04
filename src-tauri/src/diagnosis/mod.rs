@@ -15,6 +15,10 @@
 //! when the user asks for it, the check of the game's files, which only reads. The steps
 //! that write are the other program's. What a diagnosis came to is kept in memory, while
 //! the app is open.
+//!
+//! What the game's files are held against is the diagnostic's list of them, and what the
+//! app has added to that list from the patches it applied since it was built (see
+//! [`crate::known`]). Nothing is fetched for it.
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use mfp_check::known::Table;
 use mfp_check::{Kind, Outlook, Plain, Verdict};
 use mfp_kms::Server;
 use serde::Serialize;
@@ -57,6 +62,12 @@ pub(crate) struct Asked {
     /// What a run of the patch that is waiting asks the drive to have free, the usual way
     /// and the immediate way, where the patch file is on this PC and has been read.
     pub(crate) room: Option<(u64, u64)>,
+    /// The main version and minor the app knows the folder to be at, where that is no
+    /// guess: the version its page shows, where this app patched the folder to it or proved
+    /// it ([`Status::known_at`]). The game's own launcher leaves its marks behind after a
+    /// patch this app applied, until the game is started; by this the diagnosis tells a
+    /// folder at a version its list of game files does not reach from one that is broken.
+    pub(crate) vouched: Option<(u32, u32)>,
     /// What the last check found Nexon's server to have, where it is known for certain.
     pub(crate) shelf: Option<Shelf>,
     /// The line to Nexon's server is timed, where what the server has is known: how fast
@@ -97,6 +108,7 @@ pub(crate) fn asked_of(server: Server, status: &Status, checked: Option<&Checked
         game_running: check(CheckKind::Running).is_some_and(|open| !open.ok),
         writable: check(CheckKind::Writable).map(|writable| writable.ok),
         room: status.room,
+        vouched: status.known_at,
         shelf: checked.and_then(shelf),
         // The report says how fast the line is, so the app's own diagnosis measures it.
         time_the_line: true,
@@ -222,7 +234,9 @@ pub(crate) fn summary(verdict: &Verdict) -> String {
 
 /// The line a client's own page shows of a diagnosis: only of a PC that is no ordinary
 /// one, a seat without a disk or with a disk that is put back. It says which, in the plain
-/// words the page of the diagnosis says it in, and is nothing in the way of a patch.
+/// words the page of the diagnosis says it in, and is nothing in the way of a patch. Beside
+/// it the page has a button that opens the page of the diagnosis on the client's tab, which
+/// is there wherever the line is.
 pub(crate) fn row(verdict: &Verdict) -> Option<Row> {
     matches!(verdict.kind, Kind::Diskless | Kind::DiskWithRestore).then(|| Row {
         kind: RowKind::Diagnosis,
@@ -483,38 +497,55 @@ impl Kept for mfp_check::Diagnosis {
 
 /// Runs a diagnosis of what `asked` names and hands it back. `None` where it was told to
 /// stop before it was done, and where there is no diagnostic to run. `version` is the
-/// app's own, which the first line of the report says.
-pub(crate) fn diagnose(asked: &Asked, version: &str, stop: &AtomicBool) -> Option<Arc<dyn Kept>> {
+/// app's own, which the first line of the report says. `learnt` is the list of known game
+/// files the app keeps for the client, where it has added to the one the diagnostic was
+/// built with (see [`crate::known`]): the folder's files are held against it.
+pub(crate) fn diagnose(
+    asked: &Asked,
+    learnt: Option<Table>,
+    version: &str,
+    stop: &AtomicBool,
+) -> Option<Arc<dyn Kept>> {
     #[cfg(windows)]
     {
-        use mfp_check::facts::{How, PatchOnShelf, WriteTest};
-        use mfp_check::known::State;
-        use mfp_check::{Diagnosis, Head, OnShelf, Request};
-        let mut request = Request::of(&asked.install, asked.server);
-        request.head = Head::App(version.to_owned());
-        request.how = if asked.custom { How::Given } else { How::Registry };
-        request.game_running = asked.game_running;
-        // The app has tried the folder itself, or has not: either way no file is made here.
-        request.write_test = false;
-        request.writable = asked.writable.map(|took| if took { WriteTest::Passed } else { WriteTest::Failed(None) });
-        // The server is not asked what it has: the app has asked already, and says what
-        // it was told. How fast the line to it is, nobody has measured: that is asked.
-        request.online = false;
-        request.shelf = asked.shelf.as_ref().map(|shelf| OnShelf {
-            newest: State { version: shelf.newest.0, minor: shelf.newest.1 },
-            patch: shelf.patch.clone().map(|(file_name, size)| PatchOnShelf { file_name, size, originals: None }),
-            patch_is_next_main: shelf.patch_is_main,
-        });
-        request.time_the_line = asked.time_the_line;
-        request.room = asked.room.map(|(safe, immediate)| mfp_check::Room { safe, immediate });
-        let diagnosis = Diagnosis::start(&request, stop, &mut |_| {});
+        let diagnosis = mfp_check::Diagnosis::start(&request_of(asked, learnt, version), stop, &mut |_| {});
         (!diagnosis.stopped()).then(|| Arc::new(diagnosis) as Arc<dyn Kept>)
     }
     #[cfg(not(windows))]
     {
-        let _ = (asked, version, stop);
+        let _ = (asked, learnt, version, stop);
         None
     }
+}
+
+/// What the diagnostic is asked for a diagnosis of what `asked` names; `learnt` and
+/// `version` as for [`diagnose`].
+#[cfg(windows)]
+fn request_of(asked: &Asked, learnt: Option<Table>, version: &str) -> mfp_check::Request {
+    use mfp_check::facts::{How, PatchOnShelf, WriteTest};
+    use mfp_check::known::State;
+    use mfp_check::{Head, OnShelf, Request};
+    let state = |(version, minor): (u32, u32)| State { version, minor };
+    let mut request = Request::of(&asked.install, asked.server);
+    request.head = Head::App(version.to_owned());
+    request.how = if asked.custom { How::Given } else { How::Registry };
+    request.game_running = asked.game_running;
+    // The app has tried the folder itself, or has not: either way no file is made here.
+    request.write_test = false;
+    request.writable = asked.writable.map(|took| if took { WriteTest::Passed } else { WriteTest::Failed(None) });
+    // The server is not asked what it has: the app has asked already, and says what
+    // it was told. How fast the line to it is, nobody has measured: that is asked.
+    request.online = false;
+    request.shelf = asked.shelf.as_ref().map(|shelf| OnShelf {
+        newest: state(shelf.newest),
+        patch: shelf.patch.clone().map(|(file_name, size)| PatchOnShelf { file_name, size, originals: None }),
+        patch_is_next_main: shelf.patch_is_main,
+    });
+    request.time_the_line = asked.time_the_line;
+    request.room = asked.room.map(|(safe, immediate)| mfp_check::Room { safe, immediate });
+    request.learnt = learnt;
+    request.vouched = asked.vouched.map(state);
+    request
 }
 
 /// Whether the folder of `site` is quiet, with no run at work in it and nothing putting it
@@ -577,7 +608,7 @@ pub(crate) fn diagnose_if_due(app: &AppHandle, patcher: &Patcher, place: usize) 
     std::thread::spawn(move || {
         let patcher = app.state::<Patcher>();
         let site = &patcher.sites[place];
-        let kept = diagnose(&asked, &patcher.version, &stop);
+        let kept = diagnose(&asked, crate::known::kept(site), &patcher.version, &stop);
         let line = kept.as_ref().map(|kept| summary(&kept.found().verdict));
         if site.diagnosis.lock().unwrap().end(&stop, kept)
             && let Some(line) = line

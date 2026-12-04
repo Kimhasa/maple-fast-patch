@@ -114,6 +114,20 @@ pub struct Request {
     /// A table of known file states to go by in place of the one built into the program,
     /// for the client it is of: one made after a patch that came out since.
     pub table: Option<Table>,
+    /// The table the caller keeps of what the patches say that it has applied since the
+    /// one built into the program was made; see [`Table::learn`]. It is gone by where it
+    /// is of the client the folder holds and reaches further than the one built in, and is
+    /// the program's own list then, as the one built in is: a report does not tell the two
+    /// apart. A table that was handed in as [`Request::table`] goes before it.
+    pub learnt: Option<Table>,
+    /// The state the caller knows the folder to be at by what it has done itself: it
+    /// applied the patch that brought the folder there, or proved the version from the
+    /// folder's files, and the folder is as it was then. Nothing that is a guess. It is one
+    /// of the folder's marks, beside what the game's own patcher logged, what the game's
+    /// program carries and what the registry gives, and is gone by as they are: it tells a
+    /// folder at a version the list of known files does not reach from one that is broken
+    /// (see [`crate::verdict::beyond_the_list`]).
+    pub vouched: Option<State>,
     /// What the patch that is waiting needs of the game's drive, as the engine works it
     /// out from the patch file; see [`Diagnosis::with_room`].
     pub room: Option<Room>,
@@ -152,6 +166,8 @@ impl Request {
             shelf: None,
             time_the_line: false,
             table: None,
+            learnt: None,
+            vouched: None,
             room: None,
             head: Head::Check,
             sizes: Sizes::default(),
@@ -180,8 +196,8 @@ impl Extra {
     /// What the step is called.
     pub fn label(self) -> &'static str {
         match self {
-            Extra::Checksums => "파일 내용 비교 (일부)",
-            Extra::Full => "파일 내용 비교 (전체)",
+            Extra::Checksums => "파일 내용 비교(일부)",
+            Extra::Full => "파일 내용 비교(전체)",
             Extra::WriteProbe => "쓰기 검사",
             Extra::WriteLimit => "한도 검사",
         }
@@ -216,9 +232,9 @@ impl Stage {
             Stage::Server => "넥슨 패치 서버 확인 중",
             Stage::Sizes => "파일 크기 비교 중",
             Stage::Reads => "읽기 속도 측정 중",
-            Stage::Checksums => "파일 내용 비교 (일부) 중",
-            Stage::Full => "파일 내용 비교 (전체) 중",
-            Stage::Tables => "넥슨 패치 서버의 원본 표 확인 중",
+            Stage::Checksums => "파일 내용 비교(일부) 중",
+            Stage::Full => "파일 내용 비교(전체) 중",
+            Stage::Tables => "넥슨 패치 서버의 원본 파일 목록 확인 중",
             Stage::WriteProbe => "쓰기 검사 중",
             Stage::WriteLimit => "한도 검사 중",
         }
@@ -585,14 +601,14 @@ impl Diagnosis {
                 (offer.files, offer.bytes) = (files.len() as u64, files.iter().map(|(_, len)| len).sum());
                 offer.what = if step == Extra::Checksums {
                     format!(
-                        "파일 내용 비교 (일부): {} 이하 게임 파일 {}개({})를 읽어 넥슨 패치의 체크섬과 비교합니다.",
+                        "파일 내용 비교(일부): {} 이하 게임 파일 {}개({})를 읽어 넥슨 패치의 체크섬과 비교합니다.",
                         size(QUICK_LIMIT),
                         count(offer.files),
                         size(offer.bytes),
                     )
                 } else {
                     format!(
-                        "파일 내용 비교 (전체): 아직 읽지 않은 게임 파일 {}개({})를 모두 읽습니다.",
+                        "파일 내용 비교(전체): 아직 읽지 않은 게임 파일 {}개({})를 모두 읽습니다.",
                         count(offer.files),
                         size(offer.bytes)
                     )
@@ -882,7 +898,7 @@ fn settled_speed(landing: &crate::facts::Landing, line: Option<u64>) -> Option<f
 /// What the write limit test does, in one line, and what can come of it, where it is run
 /// on `named`: `설치 폴더`, or `D: 볼륨`.
 fn limit_words(named: &str, sizes: &Sizes) -> (String, Vec<String>) {
-    let step = if sizes.limit_step == 1 << 30 { "1 GB".to_owned() } else { size(sizes.limit_step) };
+    let step = if sizes.limit_step == 1 << 30 { "1GB".to_owned() } else { size(sizes.limit_step) };
     let what = format!(
         "한도 검사: {named}에 본 패치만큼({}) 임시 파일을 {step}씩 실제로 썼다가 모두 지웁니다.",
         size(sizes.limit_bytes)
@@ -959,9 +975,13 @@ fn unasked(request: &Request, stop: &AtomicBool, facts: &mut Facts, scrub: &Scru
         }
     }
 
+    let built_in = Table::built_in(facts.client);
     let given = request.table.as_ref().filter(|table| table.server == facts.client);
-    let table = given.unwrap_or_else(|| Table::built_in(facts.client));
+    // What the caller has added to the table built in counts where it adds something.
+    let learnt = request.learnt.as_ref().filter(|table| table.reaches_past(built_in));
+    let table = given.or(learnt).unwrap_or(built_in);
     facts.table_given = given.is_some();
+    facts.vouched = request.vouched;
     facts.tables[usize::from(facts.client == Server::Test)] = table.newest();
 
     // Which files are there and how long they are: no file is read for this.
@@ -1622,6 +1642,8 @@ pub fn run(options: &Options, desk: &mut dyn Desk, stop: &AtomicBool) -> (Facts,
         shelf: None,
         time_the_line: false,
         table: options.table.clone(),
+        learnt: None,
+        vouched: None,
         room: None,
         head: Head::Check,
         sizes: options.sizes(),
@@ -1737,7 +1759,7 @@ fn pick_among(options: &Options, offer: &Offer, desk: &mut dyn Desk) -> Result<u
             .map(|volume| {
                 let role = if volume.game { " 게임 드라이브(설치 폴더)" } else { "" };
                 let free = volume.free.map_or("확인 불가".to_owned(), gb);
-                let short = if volume.room { "" } else { " · 쓸 양과 남길 양보다 적음" };
+                let short = if volume.room { "" } else { " · 여유 공간 부족" };
                 format!("{}{role} · 여유 {free}{short}", volume.letter)
             })
             .collect();
@@ -1767,13 +1789,13 @@ fn locate(options: &Options, desk: &mut dyn Desk) -> (Server, How, Option<PathBu
             return (*server, how, Some(dir));
         }
     }
-    let question = "설치 폴더를 찾지 못했습니다. 메이플스토리 설치 폴더 경로를 입력해 주세요. (건너뛰려면 Enter)";
+    let question = "설치 경로를 찾을 수 없습니다. 메이플스토리 설치 경로를 입력해 주세요. (건너뛰려면 Enter)";
     while let Some(typed) = desk.answer(question).filter(|typed| !typed.trim().is_empty()) {
         let found = servers.iter().find_map(|server| Some((*server, discover::from_typed(&typed, server.client())?)));
         if let Some((server, dir)) = found {
             return (server, How::Typed, Some(dir));
         }
-        desk.status("메이플스토리 설치 폴더가 아닙니다.");
+        desk.status("메이플스토리 설치 경로가 아닙니다.");
     }
     (servers[0], How::NotFound, None)
 }
@@ -1959,7 +1981,7 @@ mod tests {
         // Each step that reads much or writes was asked for by itself, in this order. Where
         // the limit test writes is asked next on a PC with several volumes, so its question
         // names the install folder only on a PC with one.
-        let steps = ["파일 내용 비교 (일부): ", "파일 내용 비교 (전체): ", "쓰기 검사: 설치 폴더에 ", "한도 검사: "];
+        let steps = ["파일 내용 비교(일부): ", "파일 내용 비교(전체): ", "쓰기 검사: 설치 폴더에 ", "한도 검사: "];
         let asked: Vec<&String> =
             desk.asked.iter().filter(|question| steps.iter().any(|step| question.starts_with(step))).collect();
         assert_eq!(asked.len(), 4, "{:?}", desk.asked);
@@ -1970,13 +1992,13 @@ mod tests {
         let reads = facts.reads.expect("the drive was not timed");
         assert!(reads.bytes >= 16 * MIB && reads.bytes <= read::SAMPLE);
         assert!(asked.iter().all(|question| question.contains(" 이 PC의 읽기 속도(")), "{asked:?}");
-        assert!(asked[0].contains("64 MB 이하 게임 파일 ") && asked[0].contains("로 약 "), "{}", asked[0]);
-        assert!(asked[2].contains("1 MB 임시 파일 4개(4 MB)를 썼다가 지우고") && asked[2].contains("로 쓴다면 약 "));
+        assert!(asked[0].contains("64MB 이하 게임 파일 ") && asked[0].contains("로 약 "), "{}", asked[0]);
+        assert!(asked[2].contains("1MB 임시 파일 4개(4MB)를 썼다가 지우고") && asked[2].contains("로 쓴다면 약 "));
         // The write limit test says what it does and what can come of it before it asks,
         // in two lines.
         assert_eq!(asked[3].lines().count(), 2, "{}", asked[3]);
         assert!(
-            asked[3].contains("본 패치만큼(6 MB) 임시 파일을 2 MB씩 실제로 썼다가 모두 지웁니다.")
+            asked[3].contains("본 패치만큼(6MB) 임시 파일을 2MB씩 실제로 썼다가 모두 지웁니다.")
                 && asked[3].contains("다른 좌석과 함께 쓰는 매장에서는 좌석이 재부팅되거나 다른 좌석에 영향을 줄 수"),
             "{}",
             asked[3]
@@ -2072,15 +2094,12 @@ mod tests {
         let report = crate::report::render(&facts, &scrub, &Head::Check);
         let volume = &facts.game_drive.as_ref().unwrap().letter;
         assert!(
-            said(&report, &format!("{volume} 쓰기 검사")).is_some_and(|said| said.starts_with("4 MB · ")),
+            said(&report, &format!("{volume} 쓰기 검사")).is_some_and(|said| said.starts_with("4MB · ")),
             "{report}"
         );
         let limit = said(&report, "한도 검사").expect("the limit test has no row");
-        assert!(limit.starts_with(&format!("{volume} 6 MB · ")) && !report.contains("에서 중단"), "{report}");
-        assert_eq!(
-            said(&report, &format!("{volume} 설치 폴더")).as_deref(),
-            Some("임시 파일 4 MB / 6 MB 생성 후 삭제")
-        );
+        assert!(limit.starts_with(&format!("{volume} 6MB · ")) && !report.contains("에서 중단"), "{report}");
+        assert_eq!(said(&report, &format!("{volume} 설치 폴더")).as_deref(), Some("임시 파일 4MB / 6MB 생성 후 삭제"));
         assert!(said(&report, "메모리 변화").is_some() && said(&report, "검사 기준").is_some(), "{report}");
         let evidence = Evidence::of(&facts, &scrub);
         assert_eq!(evidence.limit, Some(crate::verdict::Limit::Passed { written: 6 * MIB }));
@@ -2174,21 +2193,17 @@ mod tests {
         assert_eq!(desk.asked.len(), 2, "{:?}", desk.asked);
         assert!(
             desk.asked[0]
-                .starts_with("한도 검사: 고정 볼륨 한 곳(다음에 선택, 기본은 게임 드라이브)에 본 패치만큼(36.5 GB)")
+                .starts_with("한도 검사: 고정 볼륨 한 곳(다음에 선택, 기본은 게임 드라이브)에 본 패치만큼(36.5GB)")
         );
         assert!(
             desk.asked[0]
-                .contains("1 GB씩 실제로 썼다가 모두 지웁니다. 이 PC의 읽기 속도(102 MB/s)로 쓴다면 약 6분 6초.")
+                .contains("1GB씩 실제로 썼다가 모두 지웁니다. 이 PC의 읽기 속도(102MB/s)로 쓴다면 약 6분 6초.")
         );
         assert_eq!(desk.asked[0].lines().count(), 2);
         assert_eq!(desk.asked[1], "한도 검사를 할 볼륨을 선택해 주세요.");
         assert_eq!(
             desk.offered,
-            [
-                "G: 게임 드라이브(설치 폴더) · 여유 305.0 GB",
-                "C: · 여유 154.0 GB",
-                "D: · 여유 32.0 GB · 쓸 양과 남길 양보다 적음"
-            ]
+            ["G: 게임 드라이브(설치 폴더) · 여유 305.0GB", "C: · 여유 154.0GB", "D: · 여유 32.0GB · 여유 공간 부족"]
         );
         // The volume without the room is refused with its figures, also when picked.
         let mut desk = Scripted { yes: true, picks: 2, ..Scripted::default() };
@@ -2213,7 +2228,7 @@ mod tests {
         let on_c = Options { limit_on: Some("c:".to_owned()), ..Options::default() };
         let mut desk = Scripted { yes: true, ..Scripted::default() };
         assert_eq!(picked(&on_c, &seat, None, &mut desk), Ok(1));
-        assert!(desk.asked[0].starts_with("한도 검사: C: 볼륨에 본 패치만큼(36.5 GB) 임시 파일을 1 GB씩 실제로"));
+        assert!(desk.asked[0].starts_with("한도 검사: C: 볼륨에 본 패치만큼(36.5GB) 임시 파일을 1GB씩 실제로"));
         assert!(desk.offered.is_empty() && !desk.asked[0].contains("읽기 속도"));
         let on_d = Options { limit_on: Some("D:".to_owned()), ..told.clone() };
         assert_eq!(picked(&on_d, &seat, read, &mut Scripted::default()), Err(Box::new(no_room.clone())));
@@ -2225,7 +2240,7 @@ mod tests {
         let offer =
             limit_offer(seat.to_vec(), Some("D:"), &asking.sizes(), Speeds { read, write: None }, None, &nobody);
         assert_eq!(offer.refused, Some(Refused::Limit(Box::new(no_room))));
-        assert_eq!(offer.reason, "D: 여유 32.0 GB / 필요 40.5 GB");
+        assert_eq!(offer.reason, "D: 여유 32.0GB / 필요 40.5GB");
         let offer =
             limit_offer(seat.to_vec(), Some("X:"), &asking.sizes(), Speeds { read, write: None }, None, &nobody);
         assert_eq!(
@@ -2243,7 +2258,7 @@ mod tests {
             &nobody,
         );
         assert_eq!(offer.refused, Some(Refused::Limit(Box::new(no_memory))));
-        assert_eq!(offer.reason, "메모리 5.0 GB / 필요 6.0 GB");
+        assert_eq!(offer.reason, "메모리 5.0GB / 필요 6.0GB");
 
         // A PC with one volume is asked about the install folder, and offered nothing.
         let mut desk = Scripted { yes: true, ..Scripted::default() };
@@ -2328,10 +2343,10 @@ mod tests {
         // The seat that reads its game over the network at 102 MB/s.
         let read = Some((102 * MIB) as f64);
         let said = |bytes: u64, written: bool| about(bytes, read, written).1;
-        assert_eq!(said(5_800 * MIB, false), "이 PC의 읽기 속도(102 MB/s)로 약 57초.");
-        assert_eq!(said(633 * GIB / 10, false), "이 PC의 읽기 속도(102 MB/s)로 약 10분 35초.");
-        assert_eq!(said(3 * GIB, true), "이 PC의 읽기 속도(102 MB/s)로 쓴다면 약 30초.");
-        assert_eq!(said(ROOM_NEEDED, true), "이 PC의 읽기 속도(102 MB/s)로 쓴다면 약 6분 6초.");
+        assert_eq!(said(5_800 * MIB, false), "이 PC의 읽기 속도(102MB/s)로 약 57초.");
+        assert_eq!(said(633 * GIB / 10, false), "이 PC의 읽기 속도(102MB/s)로 약 10분 35초.");
+        assert_eq!(said(3 * GIB, true), "이 PC의 읽기 속도(102MB/s)로 쓴다면 약 30초.");
+        assert_eq!(said(ROOM_NEEDED, true), "이 PC의 읽기 속도(102MB/s)로 쓴다면 약 6분 6초.");
         // The same as a figure, for whoever shows it in a window.
         assert!(about(3 * GIB, read, true).0.is_some_and(|seconds| (30.0..30.2).contains(&seconds)));
         // Nothing is said where the drive was not timed.
@@ -2479,7 +2494,7 @@ mod tests {
         let verdict = diagnosis.verdict();
         assert_eq!(verdict.patch, Outlook::Unlikely);
         assert!(verdict.patch_grounds.iter().any(|fact| fact.ends_with("크기 변경")), "{:?}", verdict.patch_grounds);
-        assert!(said(&report, "패치 가능 여부").is_some_and(|said| said.starts_with("불가능 (게임 파일")), "{report}");
+        assert!(said(&report, "패치 가능 여부").is_some_and(|said| said.starts_with("불가 · 게임 파일")), "{report}");
         // Without them the verdict says what it lacks: no test of the folder, and no
         // word from the server on whether the files are of a newer version.
         let request = Request { write_test: false, ..as_an_app(dir.path()) };
@@ -2491,6 +2506,166 @@ mod tests {
         assert_eq!(said(&report, "설치 폴더 쓰기").as_deref(), Some("미실행"), "{report}");
         assert_eq!(said(&report, "최신 게임 버전").as_deref(), Some("미확인"), "{report}");
         assert_eq!(said(&report, "임시 파일 삭제"), None, "{report}");
+    }
+
+    /// A caller that has applied patches since this program was built hands in the table
+    /// it has added them to. Where that reaches further than the table built in, the
+    /// folder is held against it, and nothing says that the list is not the program's own.
+    #[test]
+    fn table_the_caller_has_added_to_is_gone_by_where_it_reaches_further_than_the_one_built_in() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Data")).unwrap();
+        std::fs::write(dir.path().join("MapleStory.exe"), [1u8; 30]).unwrap();
+        std::fs::write(dir.path().join("Data").join("Base.wz"), [2u8; 40]).unwrap();
+        let ends = Table::built_in(Server::Live).newest();
+        let next = State { version: ends.version + 1, minor: 1 };
+        // A small table that ends at `to`, where the game's program is as long as it is in
+        // the folder. At the state before, it is shorter.
+        let table_to = |client: &str, to: State| {
+            let (from, files) = (ends, "MapleStory.exe\t0:0000000a:20\t1:0000000b:30\nData\\Base.wz\t0:0000000c:40\n");
+            let states = format!("state {} {}\nstate {} {}\n", from.version, from.minor, to.version, to.minor);
+            Some(Table::parse(&format!("client {client}\n{states}{files}")).unwrap())
+        };
+        let start = |request: Request| Diagnosis::start(&request, &AtomicBool::new(false), &mut |_| {});
+        let basis = |diagnosis: &Diagnosis| said(&diagnosis.report(), "검사 기준").unwrap();
+
+        let learnt = start(Request { learnt: table_to("live", next), ..as_an_app(dir.path()) });
+        let facts = learnt.facts();
+        assert_eq!((facts.tables[0], facts.table_given), (next, false));
+        let sizes = facts.sizes.as_ref().unwrap();
+        assert_eq!((sizes.at, sizes.tally.same_length, sizes.tally.against()), (Some(next), 2, 0));
+        assert_eq!(basis(&learnt), "파일 크기 비교");
+        assert_eq!(said(&learnt.report(), "검사 대상 버전"), Some(next.label(&mfp_kms::LIVE)));
+        // The same table handed in by whoever started the check is said to be a given one,
+        // and goes before what the caller has added to.
+        let given = start(Request { table: table_to("live", next), ..as_an_app(dir.path()) });
+        assert!(given.facts().table_given && given.facts().sizes.as_ref().unwrap().at == Some(next));
+        assert_eq!(basis(&given), "파일 크기 비교 · 지정 목록");
+        let further = State { version: next.version, minor: 2 };
+        let both =
+            Request { table: table_to("live", next), learnt: table_to("live", further), ..as_an_app(dir.path()) };
+        assert_eq!(start(both).facts().tables[0], next);
+
+        // A table that reaches no further than the one built in adds nothing to it, and
+        // neither does the other client's: the folder is held against the one built in.
+        for (what, useless) in [("no further", table_to("live", ends)), ("the test world's", table_to("test", next))] {
+            let passed_over = start(Request { learnt: useless, ..as_an_app(dir.path()) });
+            let facts = passed_over.facts();
+            assert_eq!((facts.tables[0], facts.table_given), (ends, false), "{what}");
+            assert_eq!(facts.sizes.as_ref().unwrap().at, None, "{what}");
+            assert_eq!(basis(&passed_over), "파일 크기 비교", "{what}");
+        }
+    }
+
+    /// The game's own launcher has brought the game to a version that came out after the
+    /// table was made, and the game's patcher logged that. The folder fits nothing the
+    /// table knows, and that is said as what it is: the list does not reach the version.
+    /// The files are neither counted nor held against the patch.
+    #[test]
+    fn folder_at_a_version_the_table_does_not_reach_is_told_from_one_that_is_broken() {
+        use crate::verdict::Files;
+
+        let dir = tempfile::tempdir().unwrap();
+        made_up_install(dir.path());
+        let ends = Table::built_in(Server::Live).newest();
+        let next = State { version: ends.version + 1, minor: 1 };
+        let live = &mfp_kms::LIVE;
+        let diagnosed = |logged: State, newest: State| {
+            let log = format!("패치 {:05}_{:02} 완료\r\n", logged.version, logged.minor);
+            std::fs::write(dir.path().join("Patcher.log"), log).unwrap();
+            let shelf = Some(OnShelf { newest, patch: None, patch_is_next_main: false });
+            let request = Request { shelf, writable: Some(WriteTest::Passed), ..as_an_app(dir.path()) };
+            Diagnosis::start(&request, &AtomicBool::new(false), &mut |_| {})
+        };
+        let files = |diagnosis: &Diagnosis| Evidence::of(diagnosis.facts(), diagnosis.scrub()).files;
+
+        let newer = diagnosed(next, next);
+        assert_eq!(files(&newer), Files::NotListed);
+        let report = newer.report();
+        assert_eq!(said(&report, "검사 기준").as_deref(), Some("파일 크기 비교"), "{report}");
+        assert_eq!(said(&report, "검사 대상 버전"), Some(format!("목록 없음 ({})", next.label(live))), "{report}");
+        for row in ["정상 파일", "변경 파일", "누락 파일", "검사 제외 파일", "검사 시간"] {
+            assert_eq!(said(&report, row), None, "{row} in\n{report}");
+        }
+        assert_eq!(said(&report, "현재 게임 버전"), Some(next.label(live)), "{report}");
+        // Whatever the PC the tests run on is, nothing is said of the game's files.
+        let verdict = newer.verdict();
+        let of_files = |text: &String| text.contains("게임 파일");
+        assert!(
+            !of_files(&verdict.patch_plain.reason)
+                && verdict.patch_plain.reason != "일치하는 게임 버전 없음"
+                && !verdict.patch_grounds.iter().any(of_files),
+            "{verdict:?}"
+        );
+        assert!(
+            !report.contains("개 불일치")
+                && !report.contains("개 누락")
+                && !report.contains("일치하는 게임 버전 없음")
+                && !report.contains("일치 버전 없음"),
+            "{report}"
+        );
+        // The files that are read say as little: the folder is where it was.
+        let (read, _) = stepped(&newer, Extra::Checksums);
+        assert_eq!(files(&read), Files::NotListed);
+        let report = read.report();
+        assert_eq!(said(&report, "검사 기준").as_deref(), Some("파일 내용 비교(일부)"), "{report}");
+        assert_eq!(said(&report, "검사 대상 버전"), Some(format!("목록 없음 ({})", next.label(live))), "{report}");
+
+        // The folder says it is at the newest version the table knows, and its files are
+        // other files: that is a broken folder, and is said as before.
+        let broken = diagnosed(ends, ends);
+        assert!(
+            matches!(files(&broken), Files::Differs { differs, missing: 0 } if differs > 0),
+            "{:?}",
+            files(&broken)
+        );
+        assert_eq!(broken.verdict().patch, Outlook::Unlikely);
+        let report = broken.report();
+        assert_eq!(said(&report, "검사 대상 버전"), Some(format!("{} · 일치 버전 없음", ends.label(live))), "{report}");
+        assert!(said(&report, "변경 파일").is_some_and(|said| said.ends_with('개')), "{report}");
+        assert!(said(&report, "패치 가능 여부").is_some_and(|said| said.starts_with("불가 · 게임 파일")), "{report}");
+        // So it is while the server has a version that the folder does not say it is at:
+        // the files may be that version's, and nothing is taken for certain.
+        let behind = diagnosed(ends, next);
+        assert!(matches!(files(&behind), Files::Unsettled { newer: Some(_), .. }), "{:?}", files(&behind));
+        assert_ne!(behind.verdict().patch, Outlook::Expected);
+    }
+
+    /// The app has patched the folder to a version the table does not reach, and the game
+    /// has not been started since: its own patcher logged the state before. What the app
+    /// says it knows the folder to be at is carried into the facts, and the folder is told
+    /// as one beyond the list, at that version in every row that names one.
+    #[test]
+    fn what_the_caller_knows_the_folder_to_be_at_places_it_beyond_the_table() {
+        use crate::verdict::Files;
+
+        let dir = tempfile::tempdir().unwrap();
+        made_up_install(dir.path());
+        let ends = Table::built_in(Server::Live).newest();
+        let next = State { version: ends.version + 1, minor: 1 };
+        let live = &mfp_kms::LIVE;
+        let log = format!("패치 {:05}_{:02} 완료\r\n", ends.version, ends.minor);
+        std::fs::write(dir.path().join("Patcher.log"), log).unwrap();
+        let diagnosed = |vouched: Option<State>| {
+            let shelf = Some(OnShelf { newest: next, patch: None, patch_is_next_main: false });
+            let request = Request { shelf, vouched, writable: Some(WriteTest::Passed), ..as_an_app(dir.path()) };
+            Diagnosis::start(&request, &AtomicBool::new(false), &mut |_| {})
+        };
+        let files = |diagnosis: &Diagnosis| Evidence::of(diagnosis.facts(), diagnosis.scrub()).files;
+
+        let patched = diagnosed(Some(next));
+        assert_eq!(patched.facts().vouched, Some(next));
+        assert_eq!(files(&patched), Files::NotListed);
+        let report = patched.report();
+        assert_eq!(said(&report, "검사 대상 버전"), Some(format!("목록 없음 ({})", next.label(live))), "{report}");
+        assert_eq!(said(&report, "현재 게임 버전"), Some(next.label(live)), "{report}");
+        assert!(!report.contains("일치 버전 없음"), "{report}");
+
+        // Without it the folder is held against the list, as one whose files may be of the
+        // newer version.
+        let unsaid = diagnosed(None);
+        assert_eq!(unsaid.facts().vouched, None);
+        assert!(matches!(files(&unsaid), Files::Unsettled { newer: Some(_), .. }), "{:?}", files(&unsaid));
     }
 
     #[test]
@@ -2514,7 +2689,7 @@ mod tests {
         };
         assert_eq!(found(told.report()), found(diagnosis.report()));
         let needs = |report: &str| said(report, "패치 공간").map(|said| said[said.find("필요 ").unwrap()..].to_owned());
-        assert_eq!(needs(&diagnosis.report()).as_deref(), Some("필요 36.5 GB)"));
+        assert_eq!(needs(&diagnosis.report()).as_deref(), Some("필요 36.5GB)"));
         assert_eq!(needs(&told.report()), Some(format!("필요 {})", gb(room.safe))));
         assert_eq!((told.verdict().patch, told.verdict().kind), (diagnosis.verdict().patch, diagnosis.verdict().kind));
         assert_eq!(told.with_room(None).verdict(), diagnosis.verdict());
@@ -2774,17 +2949,17 @@ mod tests {
         let both = Speeds { read: Some((106 * MIB) as f64), write: Some((106 * MIB) as f64) };
         let (seconds, cost) = both.cost_of_writing(ROOM_NEEDED);
         assert!(seconds.is_some_and(|seconds| (352.0..353.0).contains(&seconds)));
-        assert_eq!(cost, "이 PC의 쓰기 속도(106 MB/s)로 약 5분 53초.");
+        assert_eq!(cost, "이 PC의 쓰기 속도(106MB/s)로 약 5분 53초.");
         // Without a probe it is a guess from how fast the drive reads, and said as one.
         let read_only = Speeds { write: None, ..both };
-        assert_eq!(read_only.cost_of_writing(ROOM_NEEDED).1, "이 PC의 읽기 속도(106 MB/s)로 쓴다면 약 5분 53초.");
+        assert_eq!(read_only.cost_of_writing(ROOM_NEEDED).1, "이 PC의 읽기 속도(106MB/s)로 쓴다면 약 5분 53초.");
         assert_eq!(Speeds::default().cost_of_writing(ROOM_NEEDED), (None, String::new()));
         // The question says it in the same place.
         let nobody = Scrub::new(Vec::new(), Vec::new());
         let seat = vec![Target { letter: "G:".to_owned(), game: true, free: Some(305 * GIB), room: true }];
         let offer = limit_offer(seat, None, &Sizes::default(), both, None, &nobody);
         assert!(
-            offer.question.starts_with("한도 검사: 설치 폴더에 본 패치만큼(36.5 GB) 임시 파일을 1 GB씩 실제로 썼다가 모두 지웁니다. 이 PC의 쓰기 속도(106 MB/s)로 약 5분 53초.\nPC방 좌석에서는 "),
+            offer.question.starts_with("한도 검사: 설치 폴더에 본 패치만큼(36.5GB) 임시 파일을 1GB씩 실제로 썼다가 모두 지웁니다. 이 PC의 쓰기 속도(106MB/s)로 약 5분 53초.\nPC방 좌석에서는 "),
             "{}",
             offer.question
         );

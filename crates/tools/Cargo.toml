@@ -10,6 +10,9 @@ publish = false
 mfp-engine = { path = "../engine" }
 # Which programs and which addresses belong to which of the two clients.
 mfp-kms = { path = "../kms" }
+# What a patch adds to a table of known file states: `known_files` writes its tables with
+# the code the app grows its own by.
+mfp-check = { path = "../check" }
 # The made-up world writes patch files with the builder of the engine's own tests, which
 # compresses them the way the engine expects.
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }

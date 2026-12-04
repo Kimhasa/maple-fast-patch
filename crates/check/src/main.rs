@@ -35,7 +35,7 @@
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("This program runs on Windows only.");
+    eprintln!("Windows에서만 실행할 수 있습니다.");
 }
 
 #[cfg(windows)]
@@ -68,10 +68,10 @@ mod console {
 사용법: mfp-check [옵션]
   --folder <경로>        설치 폴더 지정(자동으로 찾지 않음)
   --server live|test     본섭 또는 테섭 지정
-  --checksums yes|no     파일 내용 비교, 일부(64 MB 이하 게임 파일 읽기)
-  --full yes|no          파일 내용 비교, 전체(게임 파일 전체 읽기)
-  --write-probe yes|no   쓰기 검사(고정 볼륨마다 임시 파일 1 GB 쓰기)
-  --write-limit yes|no   한도 검사(본 패치만큼 약 36.5 GB 쓰기)
+  --checksums yes|no     파일 내용 비교(일부): 64MB 이하 게임 파일 읽기
+  --full yes|no          파일 내용 비교(전체): 게임 파일 전체 읽기
+  --write-probe yes|no   쓰기 검사(고정 볼륨마다 임시 파일 1GB 쓰기)
+  --write-limit yes|no   한도 검사(본 패치만큼 약 36.5GB 쓰기)
   --write-limit-on <드라이브>  한도 검사를 할 볼륨(기본은 게임 드라이브)
   --reads no             게임 실행 중에는 읽기 속도 측정·파일 내용 비교 생략
   --no-write-test        설치 폴더 쓰기 확인 생략
@@ -147,11 +147,11 @@ mod console {
                     options.probe_bytes = megabytes.clamp(1, 4096) << 20;
                 }
                 "--table" => {
-                    let file = value("표 파일")?;
+                    let file = value("파일 목록")?;
                     let text = std::fs::read_to_string(&file)
-                        .map_err(|_| "--table: 표 파일을 읽을 수 없습니다.".to_owned())?;
+                        .map_err(|_| "--table: 파일 목록을 읽을 수 없습니다.".to_owned())?;
                     let table =
-                        Table::parse(&text).map_err(|_| "--table: 표 파일 형식이 올바르지 않습니다.".to_owned())?;
+                        Table::parse(&text).map_err(|_| "--table: 파일 목록 형식이 올바르지 않습니다.".to_owned())?;
                     options.table = Some(table);
                 }
                 "--copy" => after.copy = true,
@@ -329,9 +329,10 @@ mod console {
         }
     }
 
+    /// The error number a copy or a save failed with, after the sentence that says so.
     fn failed(why: Unknown) -> String {
         match why {
-            Unknown::Windows(code) => format!("(오류 {code})"),
+            Unknown::Windows(code) => format!(" (오류 {code})"),
             _ => String::new(),
         }
     }
@@ -360,7 +361,7 @@ mod console {
         }
         match deliver::save(&report::render(facts, scrub, &Head::Check), &folder, facts.when) {
             Ok(_) => {
-                eprintln!("검사 결과를 저장했습니다. 실행 파일 폴더의 {file_name}");
+                eprintln!("검사 결과를 실행 파일 폴더에 저장했습니다.\n{file_name}");
                 true
             }
             Err(why) => {

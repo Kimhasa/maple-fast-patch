@@ -17,10 +17,10 @@ fn verdict(kind: Kind, patch: Outlook, kept: Outlook) -> Verdict {
         kind,
         kind_grounds: vec!["Fibre Channel 디스크".to_owned(), "NSM 디스크".to_owned(), "iScsiPrt".to_owned()],
         speed_grounds: vec!["네트워크 전송 속도와 유사한 읽기 패턴".to_owned()],
-        kind_plain: plain("PC 종류", kind.plain(), "게임 디스크를 매장 서버에서 네트워크로 받아 사용"),
+        kind_plain: plain("PC 종류", kind.plain(), "매장 서버의 게임 디스크 사용"),
         patch,
-        patch_grounds: vec!["쓰기 속도가 네트워크 전송 속도와 유사".to_owned(), "한도 검사 4.0 GB에서 중단".to_owned()],
-        patch_plain: plain("클라이언트 패치", "가능", "매장의 쓰기 공간이 부족하면 중단"),
+        patch_grounds: vec!["쓰기 속도가 네트워크 전송 속도와 유사".to_owned(), "한도 검사 4.0GB에서 중단".to_owned()],
+        patch_plain: plain("클라이언트 패치", "가능", "매장 쓰기 공간 부족 시 중단"),
         kept,
         kept_grounds: Vec::new(),
         kept_plain: plain("재부팅 후", "패치 초기화", ""),
@@ -72,7 +72,7 @@ impl Kept for Made {
 /// first line as the diagnostic heads a report for the app, and one row of it.
 const BY_SIZE: &str = "Maple Fast Patch 0.1.0 · 2026.11.27 01:19\n\n[게임 파일 검사]\n검사 기준         파일 크기 비교";
 const BY_CONTENT: &str =
-    "Maple Fast Patch 0.1.0 · 2026.11.27 01:19\n\n[게임 파일 검사]\n검사 기준         파일 내용 비교 (일부)";
+    "Maple Fast Patch 0.1.0 · 2026.11.27 01:19\n\n[게임 파일 검사]\n검사 기준         파일 내용 비교(일부)";
 
 fn made(kind: Kind, takes: Option<Option<f64>>) -> Arc<dyn Kept> {
     Arc::new(Made { found: found(kind, BY_SIZE), takes, checked: Some(found(kind, BY_CONTENT)) })
@@ -136,6 +136,7 @@ fn a_diagnosis_is_told_what_the_app_knows_of_the_folder_and_of_the_server() {
         writable: Some(true),
         shelf: None,
         room: None,
+        vouched: None,
         // The line to the server is timed by every diagnosis the app has made.
         time_the_line: true,
     };
@@ -186,6 +187,55 @@ fn a_diagnosis_is_told_what_the_app_knows_of_the_folder_and_of_the_server() {
     assert_eq!(shelf(checked(None, Some(target("Ver 1.2.422")))), None);
 }
 
+/// The diagnosis is told the version the app knows the folder to be at, the one the
+/// client's page shows: where this app patched the folder to it or proved it, with the
+/// minor where that was found out, and the first where it was not. What the registry says
+/// is a guess, and is not passed on as known: the diagnostic reads the registry itself.
+#[test]
+fn a_diagnosis_is_told_the_version_the_records_say_the_folder_is_at_and_no_guess() {
+    use crate::harness::StandIns;
+    use crate::made::Registered;
+    use crate::records::{choose_dir, record_minor, record_proven, record_version};
+
+    let scratch = Scratch::new("diagnosis-vouched");
+    let install = scratch.0.join("game");
+    std::fs::create_dir_all(install.join("Data")).unwrap();
+    let program = install.join(mfp_kms::LIVE.game_program);
+    std::fs::write(&program, b"the game").unwrap();
+    let site = Site::of(&mfp_kms::LIVE, scratch.0.join("data"), StandIns::default(), Registered::at(&install, 900));
+    let told = |site: &Site| {
+        let status = crate::ready::look(site, false, false);
+        let asked = asked_of(site.client.server, &status, None).unwrap();
+        (status.version, asked.vouched)
+    };
+    let shown = |label: &str| Some(label.to_owned());
+    assert_eq!(told(&site), (shown("Ver 1.2.900"), None));
+    // A patch this app applied before the game's launcher brought the folder further: what
+    // is shown is the registry's word, and nothing more is known.
+    record_version(&site, &install, 899);
+    assert_eq!(told(&site), (shown("Ver 1.2.900"), None));
+    // A main patch this app applied, of which only the main version is known.
+    record_version(&site, &install, 901);
+    assert_eq!(told(&site), (shown("Ver 1.2.901"), Some((901, 1))));
+    record_minor(&site, &install, 901, 3);
+    assert_eq!(told(&site), (shown("Ver 1.2.901 마이너버전(3)"), Some((901, 3))));
+    #[cfg(windows)]
+    {
+        let asked = asked_of(Server::Live, &crate::ready::look(&site, false, false), None).unwrap();
+        let state = mfp_check::known::State { version: 901, minor: 3 };
+        assert_eq!(request_of(&asked, None, "0.1.0").vouched, Some(state));
+    }
+    // The folder's files have changed since: what was on record was of other files.
+    std::fs::write(&program, b"the game, patched by the launcher").unwrap();
+    assert_eq!(told(&site), (shown("Ver 1.2.900"), None));
+
+    // A copy the user picked, whose version a check proved from its files.
+    let copy = Site::of(&mfp_kms::LIVE, scratch.0.join("copy data"), StandIns::default(), Registered::nowhere());
+    choose_dir(&copy, Some(&install.to_string_lossy())).unwrap();
+    record_proven(&copy, &install, 902);
+    assert_eq!(told(&copy), (shown("Ver 1.2.902"), Some((902, 1))));
+}
+
 /// The page shows the verdict as three lines in plain words, the patch first, and every
 /// word of them is the diagnostic's own: the name of the line, the answer, and the one
 /// reason. The words of the report, which a player does not know, are not among them.
@@ -196,8 +246,8 @@ fn the_page_is_told_the_three_answers_of_a_verdict_in_the_diagnostics_plain_word
     let said: Vec<(&str, &str, &str)> =
         said.iter().map(|said| (said.title.as_str(), said.answer.as_str(), said.reason.as_str())).collect();
     let expected = [
-        ("클라이언트 패치", "가능", "매장의 쓰기 공간이 부족하면 중단"),
-        ("PC 종류", "노하드 PC방 좌석", "게임 디스크를 매장 서버에서 네트워크로 받아 사용"),
+        ("클라이언트 패치", "가능", "매장 쓰기 공간 부족 시 중단"),
+        ("PC 종류", "노하드 PC방 좌석", "매장 서버의 게임 디스크 사용"),
         // Where the diagnostic says no reason, none is shown.
         ("재부팅 후", "패치 초기화", ""),
     ];
@@ -250,7 +300,7 @@ fn each_answer_says_how_it_is_to_be_taken() {
 fn the_diagnosis_that_stands_is_told_the_room_a_run_needs_whenever_that_is_known() {
     let reason = |site: &Diagnosed| site.view(true).unwrap().answers[0].reason.clone();
     let mut site = diagnosed(made(Kind::Ordinary, Some(Some(45.0))));
-    assert_eq!(reason(&site), "매장의 쓰기 공간이 부족하면 중단");
+    assert_eq!(reason(&site), "매장 쓰기 공간 부족 시 중단");
     // The patch file has been read: the page is told anew, once.
     assert!(site.room_is(Some((36, 20))));
     assert_eq!(reason(&site), "여유 공간 36 / 20");
@@ -311,6 +361,60 @@ fn a_clients_page_shows_a_line_only_of_a_pc_that_is_no_ordinary_one() {
     assert!(Diagnosed::default().row().is_none());
     assert!(diagnosed(made(Kind::Diskless, None)).row().is_some());
     assert!(diagnosed(made(Kind::Ordinary, None)).row().is_none());
+}
+
+/// Beside the line on a client's page is a button that opens the page of the PC on the
+/// client's tab. Wherever the line is shown, that tab is there with what the line was taken
+/// from, whatever else goes on: a run at work, the game open, a check of the game's files or
+/// another diagnosis. Where there is nothing found to show, there is no line.
+#[test]
+fn wherever_a_clients_page_shows_the_line_the_page_of_the_pc_has_what_it_was_taken_from() {
+    // Whether the line is shown. Where it is, the client's tab has the answers and the
+    // report it was taken from, whether the folder is free or not.
+    let shown = |site: &Diagnosed| {
+        let Some(row) = site.row() else { return false };
+        for free in [true, false] {
+            let view = site.view(free).expect("a tab for the client");
+            assert_eq!(view.answers[1].answer, row.detail);
+            assert!(!view.report.is_empty());
+        }
+        true
+    };
+    let (mut site, now) = (Diagnosed::default(), Instant::now());
+    assert!(!shown(&site));
+    // A folder that is being diagnosed for the first time has a tab, with nothing in it yet.
+    site.see(Some(Path::new("games")), now);
+    let stop = site.begin(true, true, now).unwrap();
+    assert!(!shown(&site) && site.view(true).is_some());
+    assert!(site.end(&stop, Some(made(Kind::Diskless, Some(Some(45.0))))));
+    assert!(shown(&site));
+    // Another diagnosis, which a run that begins in the folder cuts short.
+    site.again = true;
+    let stop = site.begin(true, true, now).unwrap();
+    assert!(shown(&site));
+    site.put_off();
+    assert!(!site.end(&stop, Some(made(Kind::Ordinary, None))));
+    assert!(shown(&site));
+    // The game's files are checked.
+    let (kept, stop) = site.begin_check(true).unwrap();
+    assert!(shown(&site));
+    assert!(site.end_check(&stop, kept.check(&stop, &mut |_, _| ())));
+    assert!(shown(&site));
+    // Another diagnosis finds the PC an ordinary one: the tab says so, and there is no line.
+    site.again = true;
+    let stop = site.begin(true, true, now).unwrap();
+    assert!(site.end(&stop, Some(made(Kind::Ordinary, None))));
+    assert!(!shown(&site) && site.view(true).is_some());
+    // Of a PC that puts its disk back, as of a seat.
+    site.again = true;
+    let stop = site.begin(true, true, now).unwrap();
+    assert!(site.end(&stop, Some(made(Kind::DiskWithRestore, None))));
+    assert!(shown(&site));
+    // Another folder, and none: what was found goes, and the line with it.
+    site.see(Some(Path::new("other games")), now);
+    assert!(!shown(&site));
+    site.see(None, now);
+    assert!(!shown(&site) && site.view(true).is_none());
 }
 
 #[test]
@@ -474,10 +578,11 @@ fn the_diagnostic_itself_diagnoses_a_folder_it_is_given_and_says_so_in_a_report(
         writable: Some(true),
         shelf: Some(Shelf { newest: (421, 4), patch: None, patch_is_main: false }),
         room: Some((36 << 30, 20 << 30)),
+        vouched: None,
         // No network in a test: the line is not timed here, and the report says so.
         time_the_line: false,
     };
-    let kept = diagnose(&asked, "0.1.0", &AtomicBool::new(false)).expect("a diagnosis");
+    let kept = diagnose(&asked, None, "0.1.0", &AtomicBool::new(false)).expect("a diagnosis");
     let found = kept.found();
     if std::env::var_os("MFP_PRINT_DIAGNOSIS").is_some() {
         println!("{}", found.report);
@@ -506,7 +611,7 @@ fn the_diagnostic_itself_diagnoses_a_folder_it_is_given_and_says_so_in_a_report(
     assert_eq!(row("게임 이름").as_deref(), Some(mfp_kms::LIVE.title), "{}", found.report);
     assert_eq!(row("설치 폴더 쓰기").as_deref(), Some("성공"), "{}", found.report);
     assert_eq!(row("최신 게임 버전").as_deref(), Some("Ver 1.2.421 마이너버전(4)"), "{}", found.report);
-    assert!(row("패치 공간").is_some_and(|room| room.ends_with(" · 필요 36.0 GB)")), "{}", found.report);
+    assert!(row("패치 공간").is_some_and(|room| room.ends_with(" · 필요 36.0GB)")), "{}", found.report);
     assert_eq!(row("다운로드 속도").as_deref(), Some("미측정"), "{}", found.report);
     assert_eq!(row("응답 지연 시간").as_deref(), Some("미측정"), "{}", found.report);
     // Nothing was written to the folder, and nothing is left in it.
@@ -517,5 +622,5 @@ fn the_diagnostic_itself_diagnoses_a_folder_it_is_given_and_says_so_in_a_report(
     assert!(!found.report.contains("임시 폴더") && !found.report.contains("쓰기 검사"), "{}", found.report);
 
     // Told to stop before it begins, it hands nothing back.
-    assert!(diagnose(&asked, "0.1.0", &AtomicBool::new(true)).is_none());
+    assert!(diagnose(&asked, None, "0.1.0", &AtomicBool::new(true)).is_none());
 }

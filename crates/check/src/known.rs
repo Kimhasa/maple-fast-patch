@@ -24,11 +24,19 @@
 //!
 //! A file no patch names is not in the table. Nothing is known of it, which is not the same
 //! as it being wrong.
+//!
+//! A table grows by one patch at a time: [`Table::learn`] adds the state a patch leads to,
+//! from what the patch says ([`Says`]). The `known_files` program makes its tables that
+//! way, and so does the app: when it has applied a patch that came out after its tables
+//! were made, it adds that patch to a table it keeps, and hands the table in for a folder
+//! to be held against where it reaches further than the one built in
+//! ([`Table::reaches_past`]). [`Table::text`] writes a table down as [`Table::parse`] reads
+//! it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-use mfp_engine::plan;
+use mfp_engine::plan::{self, Action, Plan};
 use mfp_kms::{Client, Server};
 
 /// A point in the life of a client: a main version as the patch files count it, and a minor
@@ -80,7 +88,7 @@ pub enum Expect {
 /// Where what a [`Sheet`] says comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// The table built into this program.
+    /// A table: the one built into this program, or one that is gone by in its place.
     Table,
     /// The start of a patch file on Nexon's server.
     Server,
@@ -126,6 +134,131 @@ struct Row {
     changes: Vec<(usize, Expect)>,
 }
 
+impl Row {
+    /// The file is `expect` from the state numbered `state` on. Nothing is noted where it
+    /// was that already.
+    fn becomes(&mut self, state: usize, expect: Expect) {
+        if self.changes.last().is_none_or(|(_, last)| *last != expect) {
+            self.changes.push((state, expect));
+        }
+    }
+}
+
+/// Which patch of a client a patch file is: the state it starts from and the one it leads
+/// to. A patch file does not say this of itself. Its address on Nexon's server does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// A main patch: from the last minor of version `from`, whichever that was, to the
+    /// first minor of version `to`.
+    Main { from: u32, to: u32 },
+    /// A minor patch of `version`: from its minor `from` to its minor `to`.
+    Minor { version: u32, from: u32, to: u32 },
+}
+
+impl Step {
+    /// The state the patch starts from. For a main patch that is the last minor of the
+    /// version, written as minor `0`.
+    pub fn from(&self) -> State {
+        match *self {
+            Step::Main { from, .. } => State { version: from, minor: 0 },
+            Step::Minor { version, from, .. } => State { version, minor: from },
+        }
+    }
+
+    /// The state the patch leads to.
+    pub fn to(&self) -> State {
+        match *self {
+            Step::Main { to, .. } => State { version: to, minor: 1 },
+            Step::Minor { version, to, .. } => State { version, minor: to },
+        }
+    }
+}
+
+/// What a patch file says of one file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Said {
+    /// The name as the patch first writes it.
+    name: String,
+    /// The checksum the file has to have before the patch.
+    expected: Option<u32>,
+    /// What the patch makes of the file.
+    written: Option<Expect>,
+}
+
+/// What one patch file says of the files of a client: of every file it writes, what the new
+/// file's checksum and length are, of every file it starts from, what its checksum was, and
+/// which names it deletes. All of it is in the [`Plan`] the engine reads from a patch file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Says {
+    /// The files the patch names, by the form names are compared in (see [`key`]).
+    files: BTreeMap<String, Said>,
+    /// The names it deletes, in that form.
+    gone: Vec<String>,
+}
+
+impl Says {
+    /// What the patch file that `plan` was read from says.
+    pub fn of(plan: &Plan) -> Says {
+        let mut says = Says::default();
+        for (name, crc) in &plan.originals {
+            says.said(name).expected = Some(*crc);
+        }
+        for entry in &plan.entries {
+            match &entry.action {
+                Action::CreateDir => {}
+                Action::Create { len, crc } => {
+                    says.said(&entry.name).written = Some(Expect::File { crc: *crc, len: Some(*len) });
+                }
+                Action::Rebuild { old_crc, new_crc, new_len, .. } => {
+                    let said = says.said(&entry.name);
+                    if let Some(old) = old_crc {
+                        said.expected = Some(*old);
+                    }
+                    said.written = Some(Expect::File { crc: *new_crc, len: Some(*new_len) });
+                }
+                // A delete names a file or a folder, and the name does not always say
+                // which. Whatever lies below the name goes with it.
+                Action::Delete => {
+                    says.said(&entry.name);
+                    says.gone.push(key(&entry.name));
+                }
+            }
+        }
+        says
+    }
+
+    /// What is said of the file a patch calls `name`, begun if this is the first word of it.
+    fn said(&mut self, name: &str) -> &mut Said {
+        let said = self.files.entry(key(name)).or_default();
+        if said.name.is_empty() {
+            said.name = name.trim_end_matches(['\\', '/']).replace('/', "\\");
+        }
+        said
+    }
+}
+
+/// What adding a patch to a table came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Learnt {
+    /// The state the table ends at now.
+    pub to: State,
+    /// How many of the files the patch starts from the table knew already, each as the
+    /// patch expects it. A main patch does not say which minor it starts from: with none
+    /// of these, nothing has shown that it starts where the table ended.
+    pub confirmed: usize,
+}
+
+/// Why a patch was not added to a table. The table is as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unfit {
+    /// The patch starts from `from`, and the table ends at `ends_at`.
+    StartsElsewhere { from: State, ends_at: State },
+    /// Files the patch starts from are not what the table says they are at the state it
+    /// ends at: a patch between the two is missing. One line for each such file, in the
+    /// words the `known_files` program prints.
+    Contradicts(Vec<String>),
+}
+
 /// A table of known file states of one client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
@@ -157,6 +290,7 @@ impl Table {
         let mut server = None;
         let mut states = Vec::new();
         let mut rows = Vec::new();
+        let mut named = BTreeSet::new();
         for (number, line) in text.lines().enumerate() {
             let wrong = |what: &str| format!("line {}: {what}", number + 1);
             if line.is_empty() || line.starts_with('#') {
@@ -178,6 +312,10 @@ impl Table {
             // The names decide which files are read, so they are held to what a patch file
             // may name.
             plan::relative_path(name).map_err(|_| wrong("a name that leaves the folder"))?;
+            // Two lines for one file would say two things of it.
+            if !named.insert(key(name)) {
+                return Err(wrong("a file that has a line already"));
+            }
             let mut changes = Vec::new();
             for field in fields {
                 let mut parts = field.split(':');
@@ -216,6 +354,119 @@ impl Table {
         *self.states.last().expect("a table has a state")
     }
 
+    /// Whether the table is of the client `other` is of and knows a state newer than any
+    /// that `other` knows.
+    pub fn reaches_past(&self, other: &Table) -> bool {
+        self.server == other.server && self.newest().order() > other.newest().order()
+    }
+
+    /// A table of the client of `server` that knows nothing yet but where it begins: at
+    /// `state`, which the first patch that is added starts from.
+    pub fn beginning_at(server: Server, state: State) -> Table {
+        Table { server, states: vec![state], rows: Vec::new() }
+    }
+
+    /// Adds what a patch says to the table: the state the patch leads to, and what the
+    /// files are there. A table that the patch does not fit is left as it was.
+    ///
+    /// The patch has to start from the state the table ends at. For a minor patch that is
+    /// the minor it starts from. A main patch starts from the last minor of a version and
+    /// does not say which that was: it is taken to start where the table ends when that is
+    /// a state of the version it starts from, and whether it does shows in the files.
+    ///
+    /// Every file the patch starts from has to be what the table says it is at the state
+    /// it ends at, where the table says. A file that is something else there, or gone, was
+    /// changed by a patch the table has not had. That would leave a gap in the table, and
+    /// nothing is added.
+    ///
+    /// What the patch writes is what its files are at the new state, a name it deletes is
+    /// gone there with everything below it, and every other file is what it was. A file the
+    /// patch starts from that no patch before it named was that file all along: it is in
+    /// the table from the first state on, by its checksum and without a length.
+    pub fn learn(&mut self, step: Step, patch: &Says) -> Result<Learnt, Unfit> {
+        let ends_at = self.newest();
+        let starts_there = match step {
+            Step::Main { from, .. } => ends_at.version == from,
+            Step::Minor { version, from, .. } => from >= 1 && ends_at == State { version, minor: from },
+        };
+        if !starts_there {
+            return Err(Unfit::StartsElsewhere { from: step.from(), ends_at });
+        }
+        let from = self.states.len() - 1;
+        let mut rows: BTreeMap<String, Row> = BTreeMap::new();
+        for row in &self.rows {
+            rows.entry(key(&row.name)).or_insert_with(|| row.clone());
+        }
+
+        let (mut confirmed, mut against) = (0, Vec::new());
+        for (key, said) in &patch.files {
+            let (Some(expected), Some(row)) = (said.expected, rows.get(key)) else { continue };
+            let name = &row.name;
+            match row.changes[..] {
+                [.., (_, Expect::File { crc, .. })] if crc == expected => confirmed += 1,
+                // Known only as what a patch started from, which no patch has written since.
+                [(0, Expect::File { len: None, .. })] => {
+                    against.push(format!("{name}: expected as two different files while no patch wrote it"));
+                }
+                [.., (_, Expect::File { crc, .. })] => {
+                    against.push(format!("{name} at state {from}: left as {crc:08x}, expected as {expected:08x}"));
+                }
+                [.., (_, Expect::Gone)] => against.push(format!("{name} at state {from}: deleted, then expected")),
+                [] => {}
+            }
+        }
+        if !against.is_empty() {
+            return Err(Unfit::Contradicts(against));
+        }
+
+        let (to, at) = (step.to(), from + 1);
+        for (key, said) in &patch.files {
+            let row = rows.entry(key.clone()).or_insert_with(|| Row { name: said.name.clone(), changes: Vec::new() });
+            if let (true, Some(crc)) = (row.changes.is_empty(), said.expected) {
+                row.changes.push((0, Expect::File { crc, len: None }));
+            }
+            if let Some(written) = said.written {
+                row.becomes(at, written);
+            }
+        }
+        for gone in &patch.gone {
+            let below = format!("{gone}\\");
+            for (key, row) in &mut rows {
+                // A patch that deletes a name and writes it anew has written it.
+                let written = patch.files.get(key).is_some_and(|said| said.written.is_some());
+                if (key == gone || key.starts_with(&below)) && !written {
+                    row.becomes(at, Expect::Gone);
+                }
+            }
+        }
+        self.states.push(to);
+        self.rows = rows.into_values().filter(|row| !row.changes.is_empty()).collect();
+        Ok(Learnt { to, confirmed })
+    }
+
+    /// The table as text, which [`Table::parse`] reads back. A line names the client, one
+    /// line each names the states, and then each file has its line: its name and, after
+    /// tabs, what it is from which state on, as `state:checksum:length`, `state:checksum`
+    /// where the length is not known, and `state:-` where the file is gone.
+    pub fn text(&self) -> String {
+        let mut text = format!("client {}\n", self.server.key());
+        for state in &self.states {
+            text.push_str(&format!("state {} {}\n", state.version, state.minor));
+        }
+        for row in &self.rows {
+            text.push_str(&row.name);
+            for (state, expect) in &row.changes {
+                text.push_str(&match expect {
+                    Expect::File { crc, len: None } => format!("\t{state}:{crc:08x}"),
+                    Expect::File { crc, len: Some(len) } => format!("\t{state}:{crc:08x}:{len}"),
+                    Expect::Gone => format!("\t{state}:-"),
+                });
+            }
+            text.push('\n');
+        }
+        text
+    }
+
     /// What the file `name` is at the state numbered `state`, or `None` when the table does
     /// not say.
     pub fn at(&self, name: &str, state: usize) -> Option<Expect> {
@@ -242,6 +493,8 @@ fn expect_at(row: &Row, state: usize) -> Option<Expect> {
 
 #[cfg(test)]
 mod tests {
+    use mfp_engine::plan::{Entry, Layout};
+
     use super::*;
 
     const SMALL: &str = "# a comment\nclient live\nstate 900 0\nstate 901 1\nstate 901 2\n\
@@ -299,6 +552,7 @@ mod tests {
             ("client live\nstate 900 0\nData\\A.wz\t0:xyz\n", "a checksum that is no number"),
             ("client live\nstate 900 0\nData\\A.wz\t0:0000000a:big\n", "a length that is no number"),
             ("client live\nstate 900 0\n..\\Windows\\a.dll\t0:0000000a\n", "a name that leaves the folder"),
+            ("client live\nstate 900 0\nData\\A.wz\t0:0000000a\ndata/a.WZ\t0:0000000b\n", "a file with two lines"),
         ] {
             assert!(Table::parse(text).is_err(), "{why} was accepted");
         }
@@ -333,6 +587,190 @@ mod tests {
         // The last minor of a version comes after its numbered ones and before the next version.
         let order = |version, minor| State { version, minor }.order();
         assert!(order(420, 3) < order(420, 0) && order(420, 0) < order(421, 1));
+    }
+
+    /// A made-up patch, as the engine reads one: the files it starts from, and its entries.
+    fn patch(originals: &[(&str, u32)], entries: Vec<Entry>) -> Says {
+        Says::of(&Plan {
+            layout: Layout::Table,
+            originals: originals.iter().map(|(name, crc)| ((*name).to_owned(), *crc)).collect(),
+            entries,
+            contents_len: 0,
+            reach: BTreeMap::new(),
+        })
+    }
+
+    fn entry(name: &str, action: Action) -> Entry {
+        Entry { name: name.to_owned(), action }
+    }
+
+    fn creates(name: &str, crc: u32, len: u64) -> Entry {
+        entry(name, Action::Create { len, crc })
+    }
+
+    fn rebuilds(name: &str, old_crc: Option<u32>, new_crc: u32, new_len: u64) -> Entry {
+        entry(name, Action::Rebuild { old_crc, new_crc, new_len, sources: BTreeSet::new() })
+    }
+
+    fn deletes(name: &str) -> Entry {
+        entry(name, Action::Delete)
+    }
+
+    /// The main patch from 900 to 901 that the tests of [`Table::learn`] begin with.
+    fn main_patch() -> Says {
+        patch(
+            &[(r"Data\Base.wz", 0xa), ("Data/Map.wz", 0xb), (r"Data\Old.wz", 0xf), (r"Data\Dir\In.wz", 0x1)],
+            vec![
+                rebuilds(r"Data\Map.wz", Some(0xb), 0xc, 300),
+                creates(r"Data\New.wz", 0xe, 50),
+                entry(r"Data\Fresh", Action::CreateDir),
+            ],
+        )
+    }
+
+    /// The table that patch makes of one that begins at 900.
+    fn after_main_patch() -> Table {
+        let mut table = Table::beginning_at(Server::Live, State { version: 900, minor: 0 });
+        table.learn(Step::Main { from: 900, to: 901 }, &main_patch()).unwrap();
+        table
+    }
+
+    #[test]
+    fn table_grows_by_what_a_main_patch_and_its_minor_patches_say() {
+        let mut table = after_main_patch();
+        // A file the patch starts from was that file before it: known from the first state
+        // on, by its checksum alone. What it writes is known from the new state on, with
+        // its length. A folder it makes is no file. The name is the one first written.
+        assert_eq!(
+            table.text(),
+            "client live\nstate 900 0\nstate 901 1\n\
+             Data\\Base.wz\t0:0000000a\n\
+             Data\\Dir\\In.wz\t0:00000001\n\
+             Data\\Map.wz\t0:0000000b\t1:0000000c:300\n\
+             Data\\New.wz\t1:0000000e:50\n\
+             Data\\Old.wz\t0:0000000f\n"
+        );
+
+        // The minor patch after it: a file rebuilt again, a file and a folder deleted, a
+        // file written anew below that folder, a file written as it was, and a file no
+        // patch had named, which is known from the first state on from here.
+        let minor = patch(
+            &[(r"Data\Map.wz", 0xc), ("Late.dll", 0x77)],
+            vec![
+                rebuilds(r"Data\Map.wz", Some(0xc), 0xd, 400),
+                deletes(r"Data\Old.wz"),
+                deletes(r"Data\Dir\"),
+                creates(r"Data\Dir\Back.wz", 0x5, 9),
+                creates(r"data\new.wz", 0xe, 50),
+            ],
+        );
+        let learnt = table.learn(Step::Minor { version: 901, from: 1, to: 2 }, &minor).unwrap();
+        assert_eq!(learnt, Learnt { to: State { version: 901, minor: 2 }, confirmed: 1 });
+        let text = "client live\nstate 900 0\nstate 901 1\nstate 901 2\n\
+             Data\\Base.wz\t0:0000000a\n\
+             Data\\Dir\t2:-\n\
+             Data\\Dir\\Back.wz\t2:00000005:9\n\
+             Data\\Dir\\In.wz\t0:00000001\t2:-\n\
+             Data\\Map.wz\t0:0000000b\t1:0000000c:300\t2:0000000d:400\n\
+             Data\\New.wz\t1:0000000e:50\n\
+             Data\\Old.wz\t0:0000000f\t2:-\n\
+             Late.dll\t0:00000077\n";
+        assert_eq!(table.text(), text);
+        // What is written is read back as the same table.
+        assert_eq!(Table::parse(text).unwrap(), table);
+        assert_eq!(table.newest(), State { version: 901, minor: 2 });
+        assert_eq!(table.at(r"Data\Dir\In.wz", 1), Some(Expect::File { crc: 0x1, len: None }));
+        assert_eq!(table.at(r"Data\Dir\In.wz", 2), Some(Expect::Gone));
+
+        // A second main patch follows the minors of the first, from whichever was the last.
+        let next = patch(&[(r"Data\Map.wz", 0xd)], vec![rebuilds(r"Data\Map.wz", None, 0x1d, 500)]);
+        let learnt = table.learn(Step::Main { from: 901, to: 903 }, &next).unwrap();
+        assert_eq!(learnt, Learnt { to: State { version: 903, minor: 1 }, confirmed: 1 });
+        assert_eq!(table.states.len(), 4);
+        assert_eq!(table.at(r"Data\Map.wz", 3), Some(Expect::File { crc: 0x1d, len: Some(500) }));
+    }
+
+    #[test]
+    fn patch_that_does_not_start_where_the_table_ends_is_not_added() {
+        let table = after_main_patch();
+        let nothing = patch(&[], vec![creates("a.wz", 1, 1)]);
+        let (ends_at, state) = (table.newest(), |version, minor| State { version, minor });
+        for (step, from) in [
+            // A main patch from another version, behind the table or ahead of it.
+            (Step::Main { from: 900, to: 901 }, state(900, 0)),
+            (Step::Main { from: 902, to: 903 }, state(902, 0)),
+            // A minor patch of another version, and one from another minor of this one.
+            (Step::Minor { version: 900, from: 1, to: 2 }, state(900, 1)),
+            (Step::Minor { version: 901, from: 2, to: 3 }, state(901, 2)),
+        ] {
+            let mut tried = table.clone();
+            assert_eq!(tried.learn(step, &nothing), Err(Unfit::StartsElsewhere { from, ends_at }), "{step:?}");
+            assert_eq!(tried, table, "{step:?}");
+        }
+        // No minor patch starts from the last minor of a version, which has no number.
+        let mut begun = Table::beginning_at(Server::Live, state(900, 0));
+        assert!(begun.learn(Step::Minor { version: 900, from: 0, to: 1 }, &nothing).is_err());
+        // A minor patch may lead past the minor after the one it starts from.
+        let mut jumped = table.clone();
+        let learnt = jumped.learn(Step::Minor { version: 901, from: 1, to: 4 }, &nothing).unwrap();
+        assert_eq!(learnt, Learnt { to: state(901, 4), confirmed: 0 });
+    }
+
+    #[test]
+    fn patch_whose_files_are_not_what_the_table_has_is_not_added() {
+        let mut table = after_main_patch();
+        let step = Step::Minor { version: 901, from: 1, to: 2 };
+        table.learn(step, &patch(&[], vec![deletes(r"Data\Old.wz")])).unwrap();
+        let step = Step::Minor { version: 901, from: 2, to: 3 };
+        // A file a patch has written, expected as another; a file that is gone, expected;
+        // and a file no patch has written, expected as two different files.
+        let gap = patch(
+            &[(r"Data\Map.wz", 0xbad), (r"Data\Old.wz", 0xf), (r"data\base.wz", 0xbad), (r"Data\New.wz", 0xe)],
+            vec![creates("a.wz", 1, 1)],
+        );
+        let mut tried = table.clone();
+        let Err(Unfit::Contradicts(lines)) = tried.learn(step, &gap) else { panic!("the patch was added") };
+        assert_eq!(
+            lines,
+            [
+                r"Data\Base.wz: expected as two different files while no patch wrote it",
+                r"Data\Map.wz at state 2: left as 0000000c, expected as 00000bad",
+                r"Data\Old.wz at state 2: deleted, then expected",
+            ]
+        );
+        assert_eq!(tried, table);
+        // The checksum a rebuild names for the file it replaces counts as the table at the
+        // front of the patch file does.
+        let rebuilt = patch(&[], vec![rebuilds(r"Data\Map.wz", Some(0xbad), 0x2, 2)]);
+        assert!(matches!(tried.learn(step, &rebuilt), Err(Unfit::Contradicts(lines)) if lines.len() == 1));
+        // A main patch after a minor that the table has not had is found out the same way.
+        let main = patch(&[(r"Data\Map.wz", 0xd)], vec![rebuilds(r"Data\Map.wz", None, 0x1d, 500)]);
+        assert!(matches!(tried.learn(Step::Main { from: 901, to: 902 }, &main), Err(Unfit::Contradicts(_))));
+        assert_eq!(tried, table);
+    }
+
+    #[test]
+    fn built_in_tables_are_written_as_they_were_read() {
+        for text in [LIVE, TEST] {
+            let written = Table::parse(text).unwrap().text();
+            // The files begin with two lines that say what wrote them.
+            let read: String =
+                text.lines().filter(|line| !line.starts_with('#')).map(|line| format!("{line}\n")).collect();
+            assert!(written == read, "the table of {:?} is written as another text", written.lines().next());
+        }
+    }
+
+    #[test]
+    fn table_reaches_past_another_when_it_knows_a_newer_state_of_the_same_client() {
+        let built_in = Table::built_in(Server::Live);
+        let ends = built_in.newest();
+        let mut grown = built_in.clone();
+        assert!(!grown.reaches_past(built_in));
+        let step = Step::Minor { version: ends.version, from: ends.minor, to: ends.minor + 1 };
+        grown.learn(step, &patch(&[], vec![creates("a.wz", 1, 1)])).unwrap();
+        assert!(grown.reaches_past(built_in) && !built_in.reaches_past(&grown));
+        // The other client's table reaches past nothing of this one's.
+        assert!(!Table::built_in(Server::Test).reaches_past(built_in));
     }
 
     #[test]

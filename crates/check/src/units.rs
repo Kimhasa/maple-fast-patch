@@ -23,14 +23,14 @@ pub fn gigabytes(bytes: u64) -> String {
     format!("{}.{}", count(tenths / 10), tenths % 10)
 }
 
-/// A size in gigabytes with one place after the point: `211.3 GB`.
+/// A size in gigabytes with one place after the point: `211.3GB`.
 pub fn gb(bytes: u64) -> String {
-    format!("{} GB", gigabytes(bytes))
+    format!("{}GB", gigabytes(bytes))
 }
 
-/// A size in megabytes below a gigabyte and in gigabytes from there: `512 MB`, `1.1 GB`.
+/// A size in megabytes below a gigabyte and in gigabytes from there: `512MB`, `1.1GB`.
 pub fn size(bytes: u64) -> String {
-    if bytes < 1 << 30 { format!("{:.0} MB", bytes as f64 / MB) } else { gb(bytes) }
+    if bytes < 1 << 30 { format!("{:.0}MB", bytes as f64 / MB) } else { gb(bytes) }
 }
 
 /// The figure of a speed in megabytes a second, without the unit: `82`, `1,900`, and one
@@ -40,18 +40,18 @@ pub fn megabytes_a_second(bytes_a_second: f64) -> String {
     if megabytes < 10.0 { format!("{megabytes:.1}") } else { count(megabytes.round() as u64) }
 }
 
-/// A speed from bytes a second: `82 MB/s`, `1,900 MB/s`, and one place after the point
+/// A speed from bytes a second: `82MB/s`, `1,900MB/s`, and one place after the point
 /// below ten.
 pub fn speed(bytes_a_second: f64) -> String {
-    format!("{} MB/s", megabytes_a_second(bytes_a_second))
+    format!("{}MB/s", megabytes_a_second(bytes_a_second))
 }
 
-/// A time in milliseconds: `12 ms`, and one place after the point below ten.
+/// A time in milliseconds: `12ms`, and one place after the point below ten.
 pub fn milliseconds(milliseconds: f64) -> String {
     if milliseconds < 10.0 {
-        format!("{milliseconds:.1} ms")
+        format!("{milliseconds:.1}ms")
     } else {
-        format!("{} ms", count(milliseconds.round() as u64))
+        format!("{}ms", count(milliseconds.round() as u64))
     }
 }
 
@@ -65,18 +65,18 @@ pub fn took(seconds: f64) -> String {
     }
 }
 
-/// The speed of a line from bits a second: `1 Gbps`, `2.5 Gbps`, `100 Mbps`.
+/// The speed of a line from bits a second: `1Gbps`, `2.5Gbps`, `100Mbps`.
 pub fn line_speed(bits_a_second: u64) -> String {
     let megabits = bits_a_second as f64 / 1e6;
     if megabits >= 1000.0 {
         let gigabits = megabits / 1000.0;
         if (gigabits - gigabits.round()).abs() < 0.05 {
-            format!("{gigabits:.0} Gbps")
+            format!("{gigabits:.0}Gbps")
         } else {
-            format!("{gigabits:.1} Gbps")
+            format!("{gigabits:.1}Gbps")
         }
     } else {
-        format!("{megabits:.0} Mbps")
+        format!("{megabits:.0}Mbps")
     }
 }
 
@@ -124,23 +124,23 @@ mod tests {
 
     #[test]
     fn sizes_and_speeds_go_by_1024() {
-        assert_eq!(gb(211 << 30), "211.0 GB");
-        assert_eq!(gb((49 << 30) + (922 << 20)), "49.9 GB");
+        assert_eq!(gb(211 << 30), "211.0GB");
+        assert_eq!(gb((49 << 30) + (922 << 20)), "49.9GB");
         // A thousand and more get their comma, and the figure can stand without its unit.
-        assert_eq!(gb((3722 << 30) + (717 << 20)), "3,722.7 GB");
+        assert_eq!(gb((3722 << 30) + (717 << 20)), "3,722.7GB");
         assert_eq!((gigabytes(80 << 30), gigabytes((7451 << 30) + (820 << 20))), ("80.0".into(), "7,451.8".into()));
         assert_eq!(gigabytes((9 << 30) + (1023 << 20)), "10.0");
-        assert_eq!(size(512 << 20), "512 MB");
-        assert_eq!(size(1 << 30), "1.0 GB");
-        assert_eq!(speed(82.0 * MB), "82 MB/s");
-        assert_eq!(speed(1900.4 * MB), "1,900 MB/s");
-        assert_eq!(speed(9.84 * MB), "9.8 MB/s");
+        assert_eq!(size(512 << 20), "512MB");
+        assert_eq!(size(1 << 30), "1.0GB");
+        assert_eq!(speed(82.0 * MB), "82MB/s");
+        assert_eq!(speed(1900.4 * MB), "1,900MB/s");
+        assert_eq!(speed(9.84 * MB), "9.8MB/s");
         assert_eq!((megabytes_a_second(1799.2 * MB), megabytes_a_second(4.26 * MB)), ("1,799".into(), "4.3".into()));
     }
 
     #[test]
     fn short_times_are_milliseconds() {
-        assert_eq!([0.34, 4.66, 12.4, 1234.0].map(milliseconds), ["0.3 ms", "4.7 ms", "12 ms", "1,234 ms"]);
+        assert_eq!([0.34, 4.66, 12.4, 1234.0].map(milliseconds), ["0.3ms", "4.7ms", "12ms", "1,234ms"]);
     }
 
     #[test]
@@ -153,10 +153,10 @@ mod tests {
 
     #[test]
     fn line_speeds_are_named_as_cards_name_them() {
-        assert_eq!(line_speed(1_000_000_000), "1 Gbps");
-        assert_eq!(line_speed(2_500_000_000), "2.5 Gbps");
-        assert_eq!(line_speed(100_000_000), "100 Mbps");
-        assert_eq!(line_speed(866_700_000), "867 Mbps");
+        assert_eq!(line_speed(1_000_000_000), "1Gbps");
+        assert_eq!(line_speed(2_500_000_000), "2.5Gbps");
+        assert_eq!(line_speed(100_000_000), "100Mbps");
+        assert_eq!(line_speed(866_700_000), "867Mbps");
     }
 
     #[test]

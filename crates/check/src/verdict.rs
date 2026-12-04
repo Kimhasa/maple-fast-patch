@@ -84,6 +84,11 @@
 //! 8. What was expected is not told where the files fit no known version and may be of a
 //!    version this program does not know.
 //!
+//! A folder that its own marks place at a version newer than any the list of known files
+//! reaches ([`beyond_the_list`]) is held against nothing: the list says nothing of that
+//! version's files, so they neither stop a patch nor leave it open, and the answer goes
+//! by everything else.
+//!
 //! The verdict stands on what a run finds that asks nothing. What such a run did not look
 //! at is not made more of than it is: files that were held against the table by their
 //! lengths and the game's logged version are not said to be sound.
@@ -95,10 +100,13 @@
 //! short phrases the report prints. They state what was read off the PC and nothing else:
 //! no second answer, and nothing about what is expected.
 
+use mfp_kms::Server;
+
 use crate::facts::{
     Asked, Bus, Comparison, DriveKind, Facts, Halt, Landing, Place, Programs, Reads, Room, Unknown, Volume, WriteLimit,
     WriteTest,
 };
+use crate::known::State;
 use crate::privacy::Scrub;
 use crate::units::{count, gb, size};
 
@@ -488,14 +496,73 @@ pub enum Files {
         missing: usize,
     },
     /// It fits no state that is known, and it may be at one that is not: the server has a
-    /// version newer than the table built into this program (`newer` names it), or the
-    /// server could not be asked which version is the newest (`newer` is `None`). The
-    /// counts are against the nearest known state, as for [`Files::Differs`].
+    /// version newer than any the table reaches (`newer` names it), or the server could
+    /// not be asked which version is the newest (`newer` is `None`). Nothing the folder
+    /// says of itself places it at that version. The counts are against the nearest known
+    /// state, as for [`Files::Differs`].
     Unsettled {
         differs: usize,
         missing: usize,
         newer: Option<String>,
     },
+    /// It fits no state that is known, and its own marks place it at a version newer than
+    /// any the table reaches ([`beyond_the_list`]): nothing says what its files should be.
+    NotListed,
+}
+
+/// The state the game's own patcher logged last, where that names a minor version.
+fn logged(facts: &Facts) -> Option<State> {
+    let log = facts.game.as_ref()?.patcher_log.as_deref()?;
+    State::logged(log).filter(|logged| logged.minor >= 1)
+}
+
+/// The state the game's program carries as its file version: the live game's program
+/// carries `1.421.4.0` at minor 4 of 1.2.421.
+///
+/// What the test world's program carries has not been seen, and its patch files count the
+/// versions a thousand ahead of what Nexon writes, so nothing is read from it.
+fn carried(facts: &Facts) -> Option<State> {
+    let [1, version, minor, _] = facts.game.as_ref()?.file_version.ok()? else { return None };
+    let known_form = facts.client == Server::Live && minor >= 1;
+    known_form.then_some(State { version: u32::from(version), minor: u32::from(minor) })
+}
+
+/// The main version the registry gives, where the folder is the one the registry names:
+/// of any other folder it says nothing. It gives no minor, so this is the first.
+fn registered(facts: &Facts) -> Option<State> {
+    let folder = |path: &str| path.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+    let (named, held) = (facts.registry.install_dir.as_deref()?, facts.install.as_deref()?);
+    let version = facts.registry.version_hint.filter(|_| folder(named) == folder(&held.to_string_lossy()))?;
+    Some(State { version, minor: 1 })
+}
+
+/// The state a folder is at by its own marks, where the list of known files does not reach
+/// that state: `compared` is how its files stand against the list.
+///
+/// The marks are what the folder says of its version by itself: the last state the game's
+/// own patcher logged, the version the game's program carries, and what the registry gives
+/// for the folder it names. The log and the registry are written by Nexon's launcher, and
+/// are behind after a patch that something else applied until the game has been started.
+/// So there is a fourth mark: what whoever started the check knows the folder to be at by
+/// what it did itself ([`Facts::vouched`]), a patch it applied or a version it proved. The
+/// newest of them counts: a mark that is behind was left by whatever last wrote it.
+///
+/// - A folder that fits a state the list knows is at that state, whatever its marks say.
+/// - A mark that names the newest state of the list, or one before it, places the folder
+///   where the list reaches: files that are missing or different there are just that.
+/// - No folder is newer than the newest version on the server. Where that is known, a mark
+///   that names a newer one is not gone by, and where the list reaches all the server has,
+///   no folder is beyond it.
+pub fn beyond_the_list(facts: &Facts, compared: &Comparison) -> Option<State> {
+    if compared.at.is_some() || !compared.either.is_empty() {
+        return None;
+    }
+    let known_up_to = facts.tables[usize::from(facts.client == Server::Test)];
+    let newest = facts.shelf.as_ref().ok().map(|shelf| shelf.newest);
+    let reached = |mark: &State| mark.order() <= known_up_to.order();
+    let there_is = |mark: &State| newest.is_none_or(|newest| mark.order() <= newest.order());
+    let marks = [logged(facts), carried(facts), registered(facts), facts.vouched];
+    marks.into_iter().flatten().filter(|mark| !reached(mark) && there_is(mark)).max_by_key(State::order)
 }
 
 /// The comparison of the folder's files that is gone by: the full one says more than the
@@ -581,12 +648,15 @@ impl Evidence {
             Some(compared) => match (&compared.at, &compared.either[..], &compared.against) {
                 (Some(_), _, _) => Files::At { unread: compared.tally.same_length + compared.tally.unread },
                 (None, [_, ..], _) => Files::Either,
+                // The folder says of itself that it is at a version the table does not
+                // reach: what its files are held against is not what they should be.
+                (None, [], Some(_)) if beyond_the_list(facts, compared).is_some() => Files::NotListed,
                 (None, [], Some(_)) => {
                     let (differs, missing) = (compared.tally.differs.len(), compared.tally.missing.len());
                     // The table knows what the files are up to its newest state. A patch on
                     // the server only says what it starts from, so nothing knows the files
                     // of a version that came after the table was made.
-                    let known_up_to = facts.tables[usize::from(facts.client == mfp_kms::Server::Test)];
+                    let known_up_to = facts.tables[usize::from(facts.client == Server::Test)];
                     match newest {
                         Some(newest) if newest.order() <= known_up_to.order() => Files::Differs { differs, missing },
                         Some(newest) => Files::Unsettled { differs, missing, newer: Some(newest.label(client)) },
@@ -719,8 +789,9 @@ impl Kind {
 }
 
 impl Verdict {
-    /// The three answers in everyday words, in the order a page shows them: the kind of
-    /// PC, the main patch, and what a restart leaves of it.
+    /// The three answers in everyday words: the kind of PC, the main patch, and what a
+    /// restart leaves of it. Whoever shows them puts them in the order it sees fit; the
+    /// app's page begins with the patch.
     pub fn plain(&self) -> [&Plain; 3] {
         [&self.kind_plain, &self.patch_plain, &self.kept_plain]
     }
@@ -760,16 +831,16 @@ fn plain_kind(evidence: &Evidence, kind: Kind) -> Plain {
             let served = !evidence.programs.diskless.is_empty() || any(Attached::Network);
             let landed = matches!(&evidence.landed, Some(Landed { keeps: Keeps::Volume { .. }, .. }));
             if landed && !served {
-                "게임 폴더에 쓴 내용이 다른 곳에 따로 저장됨"
+                "게임 폴더에 쓴 내용이 다른 곳에 저장됨"
             } else {
-                "게임 디스크를 매장 서버에서 네트워크로 받아 사용"
+                "매장 서버의 게임 디스크 사용"
             }
         }
         Kind::DiskWithRestore => "재부팅 시 변경 내용을 되돌리는 프로그램 실행 중",
         Kind::Unknown if !evidence.install_found => "설치 폴더 없음",
-        Kind::Unknown if evidence.game.is_none() || evidence.system.is_none() => "디스크 정보를 읽지 못함",
-        Kind::Unknown if any(Attached::Unclear) || any(Attached::Share) => "디스크 종류를 알 수 없음",
-        Kind::Unknown => "PC방 좌석인지 가릴 근거 부족",
+        Kind::Unknown if evidence.game.is_none() || evidence.system.is_none() => "디스크 정보 확인 실패",
+        Kind::Unknown if any(Attached::Unclear) || any(Attached::Share) => "디스크 종류 확인 불가",
+        Kind::Unknown => "PC방 좌석 판정 근거 부족",
     };
     Plain { name: "PC 종류", answer: kind.plain(), reason: reason.to_owned() }
 }
@@ -786,8 +857,8 @@ fn plain_kind(evidence: &Evidence, kind: Kind) -> Plain {
 /// one of them was read.
 fn plain_patch(evidence: &Evidence, signs: &Signs, kind: Kind, outlook: Outlook) -> (Plain, Grounds) {
     // Whole gigabytes: what is free is rounded down, what is needed up.
-    let whole = |bytes: u64| format!("{} GB", count(bytes >> 30));
-    let up = |bytes: u64| format!("{} GB", count(bytes.div_ceil(1 << 30)));
+    let whole = |bytes: u64| format!("{}GB", count(bytes >> 30));
+    let up = |bytes: u64| format!("{}GB", count(bytes.div_ceil(1 << 30)));
     let said = |answer: &'static str, reason: String, facts: Grounds| {
         (Plain { name: "클라이언트 패치", answer, reason }, facts)
     };
@@ -799,16 +870,16 @@ fn plain_patch(evidence: &Evidence, signs: &Signs, kind: Kind, outlook: Outlook)
     if let WriteTest::Failed(code) = evidence.write_test {
         let failed =
             code.map_or("빈 파일 생성 실패".to_owned(), |code| format!("빈 파일 생성 실패 (오류 {code})"));
-        return said("불가", "설치 폴더에 쓸 수 없음".to_owned(), vec![failed]);
+        return said("불가", "설치 폴더 쓰기 실패".to_owned(), vec![failed]);
     }
     if evidence.game.as_ref().is_some_and(|game| game.read_only) {
         return said("불가", "게임 디스크가 읽기 전용".to_owned(), vec![on(letter, "읽기 전용 볼륨")]);
     }
     if let Files::Differs { differs, missing } = evidence.files {
         let reason = if missing > 0 {
-            format!("게임 파일 없음({}개)", count(missing as u64))
+            format!("게임 파일 {}개 누락", count(missing as u64))
         } else {
-            format!("게임 파일이 원본과 다름({}개)", count(differs as u64))
+            format!("게임 파일 {}개 불일치", count(differs as u64))
         };
         return said("불가", reason, off_the_list(evidence.files_by_length, differs, missing));
     }
@@ -817,11 +888,11 @@ fn plain_patch(evidence: &Evidence, signs: &Signs, kind: Kind, outlook: Outlook)
         Some(Limit::Passed { written }) if written >= MAIN_PATCH_WRITES => {
             let mut facts = vec![format!("한도 검사 {} 쓰기 성공", size(written))];
             facts.extend(evidence.limit_went.as_ref().and_then(|went| went_fact(went, kind == Kind::Diskless)));
-            return said("가능", "패치 크기만큼 쓰기 확인".to_owned(), facts);
+            return said("가능", "패치에 필요한 용량 쓰기 성공".to_owned(), facts);
         }
         Some(Limit::Stopped { written, error, halted }) if !matches!(halted, Some(Halt::Slow | Halt::TimedOut)) => {
             let why = match (error, halted, &evidence.limit_went) {
-                (Some(code), ..) => format!("쓰기 실패 (오류 {code})"),
+                (Some(code), ..) => format!("쓰기 실패(오류 {code})"),
                 (None, Some(Halt::Drive), _) => on(letter, "여유 부족"),
                 // The volume that went down with the writing is named where it was seen.
                 (None, Some(Halt::Elsewhere), Some(Went::Volume { letter: taken })) => on(taken, "여유 부족"),
@@ -851,9 +922,9 @@ fn plain_patch(evidence: &Evidence, signs: &Signs, kind: Kind, outlook: Outlook)
             Some(Landed { keeps: Keeps::Unseen, went: Went::Line { memory_held: true, .. }, .. })
         );
         let ends = if to_the_server {
-            "매장 서버 공간이 부족하면 중단"
+            "매장 서버 쓰기 공간 부족 시 중단"
         } else {
-            "매장의 쓰기 공간이 부족하면 중단"
+            "매장 쓰기 공간 부족 시 중단"
         };
         // What the write probe showed of where the seat's writes go, and how far the
         // writing was tried. Without a probe nothing was measured, and nothing is said.
@@ -898,19 +969,19 @@ fn plain_patch(evidence: &Evidence, signs: &Signs, kind: Kind, outlook: Outlook)
     }
     // Any other PC: by the game's drive.
     let Some(game) = &evidence.game else {
-        return said("확인 불가", "디스크 정보를 읽지 못함".to_owned(), vec!["게임 디스크 정보 확인 실패".to_owned()]);
+        return said("확인 불가", "디스크 정보 확인 실패".to_owned(), vec!["게임 디스크 정보 확인 실패".to_owned()]);
     };
     let Some(free) = game.free else {
-        return said("확인 불가", "디스크 여유 공간을 읽지 못함".to_owned(), vec![on(letter, "여유 확인 실패")]);
+        return said("확인 불가", "디스크 여유 공간 확인 실패".to_owned(), vec![on(letter, "여유 공간 확인 실패")]);
     };
     let room = on(letter, &format!("여유 {}", gb(free)));
     if game.attached != Attached::Disk {
-        return said("확인 불가", "디스크 종류를 알 수 없음".to_owned(), vec![not_a_disk(game)]);
+        return said("확인 불가", "디스크 종류 확인 불가".to_owned(), vec![not_a_disk(game)]);
     }
     // Something says the files come from elsewhere, and not enough to call it a seat. What
     // says so is with the kind already.
     if signs.about_a_drive() > 0 {
-        return said("확인 불가", "PC 종류를 알 수 없음".to_owned(), vec![room]);
+        return said("확인 불가", "PC 종류 확인 불가".to_owned(), vec![room]);
     }
     let (safe, immediate) = evidence.room.map_or((ROOM_NEEDED, None), |room| (room.safe, Some(room.immediate)));
     if free < safe {
@@ -927,13 +998,13 @@ fn plain_patch(evidence: &Evidence, signs: &Signs, kind: Kind, outlook: Outlook)
     if let Files::Unsettled { differs, missing, newer } = &evidence.files {
         let mut facts = off_the_list(evidence.files_by_length, *differs, *missing);
         facts.push(match newer {
-            Some(newer) => format!("서버 최신 {newer}의 파일 목록 없음"),
+            Some(newer) => format!("최신 버전({newer})의 서버 파일 목록 없음"),
             None => "서버 최신 버전 미확인".to_owned(),
         });
-        return said("확인 불가", "게임 파일이 알려진 버전과 다름".to_owned(), facts);
+        return said("확인 불가", "일치하는 게임 버전 없음".to_owned(), facts);
     }
     if matches!(evidence.write_test, WriteTest::Skipped) {
-        return said("확인 불가", "설치 폴더 쓰기 확인 안 함".to_owned(), vec![room]);
+        return said("확인 불가", "설치 폴더 쓰기 미실행".to_owned(), vec![room]);
     }
     // The careful answer agrees, or the engine's figures say more than it could.
     if outlook != Outlook::Expected && evidence.room.is_none() {
@@ -945,7 +1016,7 @@ fn plain_patch(evidence: &Evidence, signs: &Signs, kind: Kind, outlook: Outlook)
     facts.extend(wrote.then(|| "설치 폴더 쓰기 성공".to_owned()));
     facts.extend(unsettled);
     facts.extend(read.then(|| "모든 게임 파일 내용 일치".to_owned()));
-    said("가능", if read { format!("{enough} · 게임 파일 정상") } else { enough }, facts)
+    said("가능", if read { format!("{enough} · 게임 파일 내용 일치") } else { enough }, facts)
 }
 
 /// What a restart leaves of a patch in everyday words, with the one reason for it.
@@ -954,7 +1025,7 @@ fn plain_kept(kind: Kind, outlook: Outlook) -> Plain {
         (Outlook::Expected, _) => ("패치 유지", "이 PC의 디스크에 저장됨"),
         (Outlook::Unlikely, _) => ("패치 초기화", "재부팅·자리 이동 시 다시 패치 필요"),
         (Outlook::Unknown, Kind::DiskWithRestore) => ("확인 불가", "복구 프로그램 설정에 따라 다름"),
-        (Outlook::Unknown, _) => ("확인 불가", "PC 종류를 알 수 없음"),
+        (Outlook::Unknown, _) => ("확인 불가", "PC 종류 확인 불가"),
     };
     Plain { name: "재부팅 후", answer, reason: reason.to_owned() }
 }
@@ -963,7 +1034,7 @@ fn plain_kept(kind: Kind, outlook: Outlook) -> Plain {
 const HALF_A_MEGABYTE: u64 = 1 << 19;
 
 /// A fact about a drive with the drive's letter in front, where it has one:
-/// `D: 여유 200.0 GB`.
+/// `D: 여유 200.0GB`.
 fn on(letter: &str, fact: &str) -> String {
     if letter.is_empty() { fact.to_owned() } else { format!("{letter} {fact}") }
 }
@@ -1092,7 +1163,7 @@ impl Signs {
             // drive is that fast, and the first read was held up by something else.
             let held_up = reads.fresh.is_some_and(|fresh| reads.again < fresh * KEPT_BELOW);
             if reads.first > 0.0 && reads.again / reads.first >= KEPT_BELOW && !held_up {
-                signs.speeds.push(format!("반복 읽기가 {:.0}배 빠름", reads.again / reads.first));
+                signs.speeds.push(format!("반복 읽기 속도가 최초 읽기의 {:.0}배", reads.again / reads.first));
             }
         }
         // The probe wrote far faster than the drive is read: what it wrote was taken in
@@ -1425,14 +1496,14 @@ mod tests {
         // Each answer with the facts it was decided by, and no sign of anything.
         assert_eq!(verdict.kind_grounds, ["이 PC의 NVMe 디스크에 설치"]);
         assert!(verdict.speed_grounds.is_empty());
-        assert_eq!(verdict.patch_grounds, ["C: 여유 200.0 GB", "설치 폴더 쓰기 성공", "모든 게임 파일 내용 일치"]);
+        assert_eq!(verdict.patch_grounds, ["C: 여유 200.0GB", "설치 폴더 쓰기 성공", "모든 게임 파일 내용 일치"]);
         assert_eq!(verdict.kept_grounds, ["노하드·복구 프로그램 없음"]);
         // The game on a second disk of the PC changes nothing.
         let two = Evidence { game: Some(drive("D:", Attached::Disk, "SATA", 100)), same_drive: false, ..home() };
         let verdict = super::verdict(&two);
         assert_eq!((verdict.kind, verdict.patch, verdict.kept), (Kind::Ordinary, Outlook::Expected, Outlook::Expected));
         assert_eq!(verdict.kind_grounds, ["이 PC의 SATA 디스크에 설치"]);
-        assert_eq!(verdict.patch_grounds[..2], ["D: 여유 100.0 GB", "설치 폴더 쓰기 성공"]);
+        assert_eq!(verdict.patch_grounds[..2], ["D: 여유 100.0GB", "설치 폴더 쓰기 성공"]);
     }
 
     /// The seat the rules were corrected on, as it was reported without the write probe.
@@ -1464,7 +1535,7 @@ mod tests {
         // That the write did not go where the reads come from is one more sign of the seat.
         assert_eq!(verdict.speed_grounds, ["네트워크 전송 속도와 유사한 읽기 패턴", "쓰기 속도가 읽기 속도의 4.1배"]);
         // What the one reading showed is stated as the figures it is.
-        assert_eq!(verdict.patch_grounds, ["512 MB 쓰기에 메모리 808 MB 감소", "메모리 여유 20.1 GB"]);
+        assert_eq!(verdict.patch_grounds, ["512MB 쓰기에 메모리 808MB 감소", "메모리 여유 20.1GB"]);
     }
 
     /// Where memory went down by what was written after each of the probe's steps, the
@@ -1476,11 +1547,11 @@ mod tests {
         let seat = pc_room_seat(Bus::FIBRE_CHANNEL);
         let tight = verdict(&Evidence { landed: steady_probe(20 * GIB + 102 * MIB), ..seat.clone() });
         assert_eq!((tight.kind, tight.patch, tight.kept), (Kind::Diskless, Outlook::Unknown, Outlook::Unlikely));
-        assert_eq!(tight.patch_grounds, ["단계마다 쓴 만큼 메모리 감소", "메모리 여유 20.1 GB"]);
+        assert_eq!(tight.patch_grounds, ["단계마다 쓴 만큼 메모리 감소", "메모리 여유 20.1GB"]);
         // With more memory than the patch writes it is the same answer.
         let roomy = verdict(&Evidence { landed: steady_probe(48 * GIB), ..seat.clone() });
         assert_eq!((roomy.kind, roomy.patch), (Kind::Diskless, Outlook::Unknown));
-        assert_eq!(roomy.patch_grounds[1], "메모리 여유 48.0 GB");
+        assert_eq!(roomy.patch_grounds[1], "메모리 여유 48.0GB");
         // In none of these is the test that writes as much as a patch said to be needed,
         // and the answer a player reads is the same.
         for landed in [steady_probe(20 * GIB), steady_probe(48 * GIB), seats_probe()] {
@@ -1491,7 +1562,7 @@ mod tests {
                 "{:?}",
                 verdict.patch_grounds
             );
-            assert_eq!(verdict.patch_plain.reason, "매장의 쓰기 공간이 부족하면 중단");
+            assert_eq!(verdict.patch_plain.reason, "매장 쓰기 공간 부족 시 중단");
         }
     }
 
@@ -1567,8 +1638,8 @@ mod tests {
         assert_eq!(
             verdict.plain().map(|row| (row.answer, row.reason.as_str())),
             [
-                ("노하드 PC방 좌석", "게임 디스크를 매장 서버에서 네트워크로 받아 사용"),
-                ("가능", "매장의 쓰기 공간이 부족하면 중단"),
+                ("노하드 PC방 좌석", "매장 서버의 게임 디스크 사용"),
+                ("가능", "매장 쓰기 공간 부족 시 중단"),
                 ("패치 초기화", "재부팅·자리 이동 시 다시 패치 필요"),
             ]
         );
@@ -1600,8 +1671,8 @@ mod tests {
         assert!(matches!(went(&on_d, line), Went::Line { from: 0, memory_held: true, .. }), "{:?}", went(&on_d, line));
         let probed_seat = super::verdict(&Evidence { landed: Landed::of(&on_d, line), ..second_seat() });
         assert_eq!((probed_seat.kind, probed_seat.patch), (Kind::Diskless, Outlook::Unknown));
-        assert_eq!(probed_seat.patch_grounds, ["쓰기 속도가 네트워크 전송 속도와 유사", "쓰기 중 메모리 111 MB 감소"]);
-        assert_eq!(probed_seat.patch_plain.reason, "매장 서버 공간이 부족하면 중단");
+        assert_eq!(probed_seat.patch_grounds, ["쓰기 속도가 네트워크 전송 속도와 유사", "쓰기 중 메모리 111MB 감소"]);
+        assert_eq!(probed_seat.patch_plain.reason, "매장 서버 쓰기 공간 부족 시 중단");
         for (speeds, settled) in [([95.0, 94.0, 93.0, 93.0], 94.0), ([95.0, 96.0, 96.0, 96.0], 96.0)] {
             let went = went(&probed(speeds, [7, 2, 0, 0]), line);
             assert!(
@@ -1727,8 +1798,8 @@ mod tests {
         let verdict = verdict(&Evidence { landed: Landed::of(&on_g, line), ..seat.clone() });
         assert_eq!((verdict.kind, verdict.patch, verdict.kept), (Kind::Diskless, Outlook::Unknown, Outlook::Unlikely));
         // What was seen is said: where the writing settled, and what memory did.
-        assert_eq!(verdict.patch_grounds, ["쓰기 후반 속도가 네트워크 전송 속도와 유사", "쓰기 중 메모리 162 MB 감소"]);
-        assert_eq!(verdict.patch_plain.reason, "매장 서버 공간이 부족하면 중단");
+        assert_eq!(verdict.patch_grounds, ["쓰기 후반 속도가 네트워크 전송 속도와 유사", "쓰기 중 메모리 162MB 감소"]);
+        assert_eq!(verdict.patch_plain.reason, "매장 서버 쓰기 공간 부족 시 중단");
         // Without a wired line, and for a probe that is fast in every step, the speed
         // shows nothing, and that nothing moved with the writes is all there is to say.
         assert_eq!(went(&on_g, None), Went::Unseen);
@@ -1736,7 +1807,7 @@ mod tests {
         assert_eq!(went(&fast, line), Went::Unseen);
         let unseen = super::verdict(&Evidence { landed: Landed::of(&fast, line), ..seat });
         assert_eq!(unseen.patch_grounds, ["쓴 만큼 줄어든 메모리·드라이브 없음"]);
-        assert_eq!(unseen.patch_plain.reason, "매장의 쓰기 공간이 부족하면 중단");
+        assert_eq!(unseen.patch_plain.reason, "매장 쓰기 공간 부족 시 중단");
     }
 
     /// The seat's own run of the write limit test, as 0.2.0 saw its first four steps:
@@ -1756,7 +1827,7 @@ mod tests {
         assert_eq!((landing.written, landing.halted, landing.steps.len()), (ROOM_NEEDED, None, 37));
         let verdict = after_the_limit_test(&landing);
         assert_eq!((verdict.kind, verdict.patch, verdict.kept), (Kind::Diskless, Outlook::Expected, Outlook::Unlikely));
-        assert_eq!(verdict.patch_grounds, ["한도 검사 36.5 GB 쓰기 성공", "1.0 GB부터 네트워크 전송 속도와 유사"]);
+        assert_eq!(verdict.patch_grounds, ["한도 검사 36.5GB 쓰기 성공", "1.0GB부터 네트워크 전송 속도와 유사"]);
     }
 
     /// The write limit test as it would go on a seat whose readings are made up, on a
@@ -1836,7 +1907,7 @@ mod tests {
         assert!((104.9 * MB_S..105.1 * MB_S).contains(&speed), "{speed}");
         let verdict = after_the_limit_test(&landing);
         assert_eq!((verdict.kind, verdict.patch, verdict.kept), (Kind::Diskless, Outlook::Expected, Outlook::Unlikely));
-        assert_eq!(verdict.patch_grounds, ["한도 검사 36.5 GB 쓰기 성공", "3.0 GB부터 네트워크 전송 속도와 유사"]);
+        assert_eq!(verdict.patch_grounds, ["한도 검사 36.5GB 쓰기 성공", "3.0GB부터 네트워크 전송 속도와 유사"]);
         // The same speeds on a PC with a disk of its own are a disk that got slower:
         // stated as the figure it is, on either kind of PC.
         let at_home = super::verdict(&Evidence {
@@ -1845,7 +1916,7 @@ mod tests {
             ..home()
         });
         assert_eq!(at_home.patch, Outlook::Expected);
-        assert_eq!(at_home.patch_grounds[1], "3.0 GB부터 네트워크 전송 속도와 유사");
+        assert_eq!(at_home.patch_grounds[1], "3.0GB부터 네트워크 전송 속도와 유사");
         // Without a wired line there is no such speed to hold the steps against.
         assert_eq!(went(&landing, None), Went::Unseen);
 
@@ -1867,13 +1938,13 @@ mod tests {
             limit_went: Some(went(&served, Some(1_000_000_000))),
             ..home()
         });
-        assert_eq!(at_home.patch_grounds, ["한도 검사 36.5 GB 쓰기 성공"]);
+        assert_eq!(at_home.patch_grounds, ["한도 검사 36.5GB 쓰기 성공"]);
         // And a run of which nothing can be said but that it went through.
         let plain = limit_run(before, |_| (414.0, before - 200 * MIB));
         assert_eq!(went(&plain, Some(1_000_000_000)), Went::Unseen);
         let verdict = after_the_limit_test(&plain);
         assert_eq!(verdict.patch, Outlook::Expected);
-        assert_eq!(verdict.patch_grounds, ["한도 검사 36.5 GB 쓰기 성공"]);
+        assert_eq!(verdict.patch_grounds, ["한도 검사 36.5GB 쓰기 성공"]);
     }
 
     /// Memory falls by what is written, step after step, all the way to what the test
@@ -1887,7 +1958,7 @@ mod tests {
         assert_eq!((landing.written, landing.halted), (16 * GIB, Some(Halt::Memory)));
         let verdict = after_the_limit_test(&landing);
         assert_eq!((verdict.kind, verdict.patch, verdict.kept), (Kind::Diskless, Outlook::Unlikely, Outlook::Unlikely));
-        assert_eq!(verdict.patch_grounds, ["한도 검사 16.0 GB에서 중단", "메모리 부족"]);
+        assert_eq!(verdict.patch_grounds, ["한도 검사 16.0GB에서 중단", "메모리 부족"]);
     }
 
     /// The writing falls far under what the line carries, for two steps: the test ends
@@ -1901,7 +1972,7 @@ mod tests {
         let verdict = after_the_limit_test(&landing);
         assert_eq!((verdict.kind, verdict.patch, verdict.kept), (Kind::Diskless, Outlook::Unknown, Outlook::Unlikely));
         // How far it got is a fact. That it settled nothing shows in the answer.
-        assert_eq!(verdict.patch_grounds, ["한도 검사 7.0 GB에서 중단"]);
+        assert_eq!(verdict.patch_grounds, ["한도 검사 7.0GB에서 중단"]);
         assert_eq!(verdict.patch_plain.answer, "가능");
     }
 
@@ -1939,10 +2010,10 @@ mod tests {
         ] {
             let passed = verdict(&Evidence { limit: wrote_it_all, ..pc.clone() });
             assert_eq!((passed.kind, passed.patch, passed.kept), (kind, Outlook::Expected, kept), "{pc:?}");
-            assert_eq!(passed.patch_grounds, ["한도 검사 36.5 GB 쓰기 성공"]);
+            assert_eq!(passed.patch_grounds, ["한도 검사 36.5GB 쓰기 성공"]);
             let failed = verdict(&Evidence { limit: stopped, ..pc.clone() });
             assert_eq!((failed.kind, failed.patch, failed.kept), (kind, Outlook::Unlikely, kept), "{pc:?}");
-            assert_eq!(failed.patch_grounds, ["한도 검사 21.0 GB에서 중단", "쓰기 실패 (오류 112)"]);
+            assert_eq!(failed.patch_grounds, ["한도 검사 21.0GB에서 중단", "쓰기 실패(오류 112)"]);
         }
         // The test ended itself because what took its writes was nearly used up: that is
         // a measurement of how much the PC takes, and it was less than a patch writes.
@@ -1953,7 +2024,7 @@ mod tests {
         {
             let verdict = verdict(&Evidence { limit: ended(16 * GIB, halt), ..seat.clone() });
             assert_eq!(verdict.patch, Outlook::Unlikely);
-            assert_eq!(verdict.patch_grounds, ["한도 검사 16.0 GB에서 중단", why]);
+            assert_eq!(verdict.patch_grounds, ["한도 검사 16.0GB에서 중단", why]);
         }
         // The volume that went down with the writing is named where it was seen.
         let on_d = Evidence {
@@ -1970,18 +2041,18 @@ mod tests {
             assert_eq!(at_home.patch, Outlook::Expected);
             assert_eq!(
                 at_home.patch_grounds,
-                ["C: 여유 200.0 GB", "설치 폴더 쓰기 성공", "한도 검사 20.0 GB에서 중단", "모든 게임 파일 내용 일치"]
+                ["C: 여유 200.0GB", "설치 폴더 쓰기 성공", "한도 검사 20.0GB에서 중단", "모든 게임 파일 내용 일치"]
             );
             let on_a_seat = verdict(&Evidence { limit: ended(20 * GIB, halt), ..seat.clone() });
             assert_eq!(on_a_seat.patch, Outlook::Unknown);
-            assert_eq!(on_a_seat.patch_grounds, ["한도 검사 20.0 GB에서 중단"]);
+            assert_eq!(on_a_seat.patch_grounds, ["한도 검사 20.0GB에서 중단"]);
         }
         // A test that was run with less than a main patch writes decides nothing: what
         // the drive says decides, as without it.
         let small = Some(Limit::Passed { written: 300 * MIB });
         let seat = verdict(&Evidence { limit: small, ..pc_room_seat(Bus::FIBRE_CHANNEL) });
         assert_eq!(seat.patch, Outlook::Unknown);
-        assert_eq!(seat.patch_grounds, ["한도 검사는 300 MB만 씀"]);
+        assert_eq!(seat.patch_grounds, ["한도 검사는 300MB만 씀"]);
         assert_eq!(verdict(&Evidence { limit: small, ..home() }).patch, Outlook::Expected);
         // Files that are not Nexon's stop a patch even where the writing went through.
         let files = Files::Differs { differs: 2, missing: 0 };
@@ -2069,7 +2140,7 @@ mod tests {
         ];
         let stated = [
             "네트워크 전송 속도와 유사한 읽기 패턴",
-            "반복 읽기가 23배 빠름",
+            "반복 읽기 속도가 최초 읽기의 23배",
             "디스크 이름에 virtual 포함",
             "쓰기 속도가 읽기 속도의 2.8배",
         ];
@@ -2092,7 +2163,7 @@ mod tests {
             (Kind::Diskless, Outlook::Unknown, Outlook::Unlikely)
         );
         assert_eq!(in_a_shop.kind_grounds, ["pmclient.exe"]);
-        assert_eq!(in_a_shop.speed_grounds, ["반복 읽기가 23배 빠름"]);
+        assert_eq!(in_a_shop.speed_grounds, ["반복 읽기 속도가 최초 읽기의 23배"]);
     }
 
     /// The other way round: nothing that a home PC does by itself makes it a seat.
@@ -2123,7 +2194,7 @@ mod tests {
         let kept = Reads { fresh: Some(85.0 * MB_S), ..reads(80.0, 1856.0, 0.4).unwrap() };
         let verdict = super::verdict(&Evidence { reads: Some(kept), line: None, ..home() });
         assert_eq!(verdict.kind, Kind::Unknown);
-        assert_eq!(verdict.speed_grounds, ["반복 읽기가 23배 빠름"]);
+        assert_eq!(verdict.speed_grounds, ["반복 읽기 속도가 최초 읽기의 23배"]);
         // A hard disk that happens to read as fast as the 1 Gbps cable carries, and seeks
         // like a hard disk; and the same with a probe that wrote as fast as it reads.
         let hard_disk = Evidence {
@@ -2307,6 +2378,8 @@ mod tests {
         assert_eq!((verdict.kind, verdict.patch), (Kind::Unknown, Outlook::Unknown));
         assert_eq!(verdict.kind_grounds, ["게임 디스크 정보 확인 실패"]);
         assert_eq!(verdict.patch_grounds, ["게임 디스크 정보 확인 실패"]);
+        assert_eq!(verdict.kind_plain.reason, "디스크 정보 확인 실패");
+        assert_eq!(verdict.patch_plain.reason, "디스크 정보 확인 실패");
     }
 
     #[test]
@@ -2330,13 +2403,13 @@ mod tests {
         let tight = Evidence { game: Some(drive("C:", Attached::Disk, "NVMe", 36)), ..home() };
         let verdict = verdict(&tight);
         assert_eq!((verdict.kind, verdict.patch, verdict.kept), (Kind::Ordinary, Outlook::Unlikely, Outlook::Expected));
-        assert_eq!(verdict.patch_grounds, ["C: 여유 36.0 GB", "일반 패치 필요 36.5 GB"]);
+        assert_eq!(verdict.patch_grounds, ["C: 여유 36.0GB", "일반 패치 필요 36.5GB"]);
         // With the engine's figures for the waiting patch, both ways of patching are said.
         let room = Some(Room { safe: 71 * GIB / 2, immediate: 9 * GIB });
         let short = Evidence { room, game: Some(drive("C:", Attached::Disk, "NVMe", 20)), ..home() };
         assert_eq!(
             super::verdict(&short).patch_grounds,
-            ["C: 여유 20.0 GB", "일반 패치 필요 35.5 GB", "즉시 패치 필요 9.0 GB"]
+            ["C: 여유 20.0GB", "일반 패치 필요 35.5GB", "즉시 패치 필요 9.0GB"]
         );
         // Exactly enough is enough.
         let enough = Drive { free: Some(ROOM_NEEDED), ..drive("C:", Attached::Disk, "NVMe", 0) };
@@ -2345,7 +2418,8 @@ mod tests {
         let unread = Drive { free: None, ..drive("C:", Attached::Disk, "NVMe", 0) };
         let verdict = super::verdict(&Evidence { game: Some(unread), ..home() });
         assert_eq!(verdict.patch, Outlook::Unknown);
-        assert_eq!(verdict.patch_grounds, ["C: 여유 확인 실패"]);
+        assert_eq!(verdict.patch_grounds, ["C: 여유 공간 확인 실패"]);
+        assert_eq!(verdict.patch_plain.reason, "디스크 여유 공간 확인 실패");
     }
 
     #[test]
@@ -2375,7 +2449,10 @@ mod tests {
         // The server has a minor the table was made before.
         let newer = verdict(&Evidence { files: unsettled(Some("Ver 1.2.421 마이너버전(5)")), ..home() });
         assert_eq!((newer.kind, newer.patch, newer.kept), (Kind::Ordinary, Outlook::Unknown, Outlook::Expected));
-        assert_eq!(newer.patch_grounds, ["게임 파일 9개 변경", "서버 최신 Ver 1.2.421 마이너버전(5)의 파일 목록 없음"]);
+        assert_eq!(
+            newer.patch_grounds,
+            ["게임 파일 9개 변경", "최신 버전(Ver 1.2.421 마이너버전(5))의 서버 파일 목록 없음"]
+        );
         // The server could not be asked.
         let unasked = verdict(&Evidence { files: unsettled(None), ..home() });
         assert_eq!(unasked.patch, Outlook::Unknown);
@@ -2385,12 +2462,238 @@ mod tests {
         assert_eq!(verdict(&tight).patch, Outlook::Unlikely);
     }
 
+    /// What was found of a folder of the live game at `D:\Games\Maple` whose files fit no
+    /// state the list knows: nine of them are other files than the newest state names.
+    /// `log` is the state the game's own patcher logged last, and `newest` the newest
+    /// state on the server, where either is known. The game's program carries no version,
+    /// and the registry names no folder.
+    fn fits_nothing(log: Option<State>, newest: Option<State>) -> Facts {
+        use crate::compare::Tally;
+        use crate::facts::{Game, Shelf};
+        use crate::known::Source;
+
+        let known_up_to = Facts::none_yet(0).tables[0];
+        let differs = (0..9).map(|at| format!(r"Data\Map\Map_{at:03}.wz")).collect();
+        let shelf = |newest| Shelf {
+            newest,
+            patch: None,
+            patch_is_next_main: false,
+            sample: Err(Unknown::Skipped),
+            round_trip: Err(Unknown::Skipped),
+        };
+        Facts {
+            install: Some(std::path::PathBuf::from(r"D:\Games\Maple")),
+            game: Some(Game {
+                file_version: Err(Unknown::Windows(1812)),
+                patcher_log: log.map(|log| format!("{:05}_{:02}", log.version, log.minor)),
+                files: Ok((1225, 63 * GIB)),
+                app_traces: false,
+            }),
+            shelf: newest.map(shelf).ok_or(Unknown::Skipped),
+            sizes: Ok(Comparison {
+                by_length: true,
+                at: None,
+                either: Vec::new(),
+                against: Some((known_up_to, Source::Table)),
+                tally: Tally { same_length: 708, unread: 495, differs, ..Tally::default() },
+                not_in_table: 13,
+                bytes_read: 0,
+                seconds: 0.0,
+                cut_short: false,
+            }),
+            ..Facts::none_yet(0)
+        }
+    }
+
+    /// The state a folder is beyond the list at, and how its files stand for the verdict.
+    fn placed(facts: &Facts) -> (Option<State>, Files) {
+        let compared = facts.sizes.as_ref().expect("the files were compared");
+        (beyond_the_list(facts, compared), Evidence::of(facts, &Scrub::new(Vec::new(), Vec::new())).files)
+    }
+
+    #[test]
+    fn folder_whose_own_marks_name_a_version_the_list_does_not_reach_is_beyond_the_list() {
+        let known = Facts::none_yet(0).tables[0];
+        let state = |version: u32, minor: u32| State { version, minor };
+        let (next_minor, next) = (state(known.version, known.minor + 1), state(known.version + 1, 1));
+        // The game's own patcher logged a minor or a version after the last the list knows,
+        // as it does when the game's launcher has brought the game up to date. Whether the
+        // server is known to have that version, or was not asked: the folder is beyond the
+        // list, and what its files were held against says nothing of them.
+        for at in [next_minor, next, state(known.version + 2, 3)] {
+            for newest in [None, Some(at), Some(state(at.version + 1, 1))] {
+                assert_eq!(placed(&fits_nothing(Some(at), newest)), (Some(at), Files::NotListed), "{at:?} {newest:?}");
+            }
+        }
+        // The program the game is carries its version, where it carries one: the live
+        // game's, as `1.422.2.0`. Every patch replaces it, also one this app applied, of
+        // which the game's own patcher has logged nothing.
+        let carrying = |facts: Facts, version: [u16; 4]| {
+            let game = facts.game.clone().map(|game| crate::facts::Game { file_version: Ok(version), ..game });
+            Facts { game, ..facts }
+        };
+        let later = state(next.version, 2);
+        let patched_here = carrying(fits_nothing(Some(known), Some(later)), [1, next.version as u16, 2, 0]);
+        assert_eq!(placed(&patched_here), (Some(later), Files::NotListed));
+        // What the test world's program carries has not been seen: it is not gone by.
+        let test_world = Facts { client: Server::Test, ..patched_here.clone() };
+        assert_eq!(placed(&test_world).0, None);
+        // Nor are four numbers of another form.
+        for other in [[2, next.version as u16, 2, 0], [1, next.version as u16, 0, 0], [0, 0, 0, 0]] {
+            assert_eq!(placed(&carrying(fits_nothing(Some(known), Some(later)), other)).0, None, "{other:?}");
+        }
+        // The registry gives the main version of the folder it names, once the game was
+        // started at that version, and no minor. Of any other folder it says nothing.
+        let registered = |folder: &str| crate::facts::Registry {
+            install_dir: Some(folder.to_owned()),
+            version_hint: Some(next.version),
+        };
+        let by_registry = |folder: &str| Facts { registry: registered(folder), ..fits_nothing(Some(known), None) };
+        assert_eq!(placed(&by_registry(r"d:\games\MAPLE\")), (Some(next), Files::NotListed));
+        assert_eq!(placed(&by_registry(r"E:\Other\Maple")).0, None);
+        // The newest of the marks counts: one that is behind was left by whatever wrote it last.
+        let both = carrying(fits_nothing(Some(next), None), [1, next.version as u16, 3, 0]);
+        assert_eq!(placed(&both).0, Some(state(next.version, 3)));
+        let both = Facts { registry: registered(r"D:\Games\Maple"), ..fits_nothing(Some(later), None) };
+        assert_eq!(placed(&both).0, Some(later));
+    }
+
+    /// Whoever started the check applied a patch the list could not learn from, and the
+    /// game has not been started since: the game's patcher logged the state before, and the
+    /// registry gives the version before. What the caller knows the folder to be at is a
+    /// mark of its own, gone by under the rules the other marks are.
+    #[test]
+    fn what_the_caller_knows_the_folder_to_be_at_is_gone_by_as_its_other_marks_are() {
+        let known = Facts::none_yet(0).tables[0];
+        let state = |version: u32, minor: u32| State { version, minor };
+        let (next_minor, next) = (state(known.version, known.minor + 1), state(known.version + 1, 1));
+        let vouched = |log: Option<State>, newest: Option<State>, at: State| Facts {
+            vouched: Some(at),
+            ..fits_nothing(log, newest)
+        };
+        // By itself it places the folder beyond the list, whether the server is known to
+        // have that version or was not asked.
+        for at in [next_minor, next, state(next.version, 3)] {
+            for newest in [None, Some(at), Some(state(at.version + 1, 1))] {
+                assert_eq!(placed(&vouched(None, newest, at)), (Some(at), Files::NotListed), "{at:?} {newest:?}");
+            }
+        }
+        // The marks Nexon's launcher writes are behind: the newest mark counts.
+        let registry = crate::facts::Registry {
+            install_dir: Some(r"D:\Games\Maple".to_owned()),
+            version_hint: Some(known.version),
+        };
+        let stale = Facts { registry, ..vouched(Some(known), Some(next), next) };
+        assert_eq!(placed(&stale), (Some(next), Files::NotListed));
+        // The launcher applied a minor the list does not know, and the caller the main
+        // patch after it.
+        assert_eq!(placed(&vouched(Some(next_minor), Some(next), next)).0, Some(next));
+        // And where the launcher's mark is the newer one, that one counts.
+        assert_eq!(placed(&vouched(Some(state(next.version, 2)), None, next)).0, Some(state(next.version, 2)));
+
+        // A mark newer than the newest version on the server is not gone by: where the list
+        // reaches all the server has, no folder is beyond it, and where it does not, the
+        // other marks decide as they would without it.
+        let differs = Files::Differs { differs: 9, missing: 0 };
+        assert_eq!(placed(&vouched(None, Some(known), next)), (None, differs.clone()));
+        let too_new = state(next.version + 1, 1);
+        assert_eq!(placed(&vouched(None, Some(next), too_new)), placed(&fits_nothing(None, Some(next))));
+        assert_eq!(placed(&vouched(Some(next_minor), Some(next), too_new)).0, Some(next_minor));
+
+        // A mark at the newest state of the list, or before it, changes nothing.
+        for at in [known, state(known.version, 1), state(known.version - 1, 1)] {
+            for (log, newest) in [(None, Some(known)), (None, Some(next)), (None, None), (Some(next), Some(next))] {
+                assert_eq!(placed(&vouched(log, newest, at)), placed(&fits_nothing(log, newest)), "{at:?} {log:?}");
+            }
+        }
+        assert_eq!(placed(&vouched(None, Some(known), known)), (None, differs));
+
+        // A folder that fits a state the list knows is at that state, whatever it says.
+        let mut fits = vouched(None, Some(next), next);
+        fits.sizes.as_mut().unwrap().at = Some(known);
+        assert_eq!(placed(&fits), (None, Files::At { unread: 708 + 495 }));
+        let mut open = vouched(None, Some(next), next);
+        open.sizes.as_mut().unwrap().either = vec![state(known.version, 1), known];
+        assert_eq!(placed(&open), (None, Files::Either));
+    }
+
+    #[test]
+    fn folder_that_its_marks_place_where_the_list_reaches_is_told_as_before() {
+        let known = Facts::none_yet(0).tables[0];
+        let state = |version: u32, minor: u32| State { version, minor };
+        let (before, next) = (state(known.version, 1), state(known.version + 1, 1));
+        let differs = Files::Differs { differs: 9, missing: 0 };
+        let unsettled = |newer: Option<State>| Files::Unsettled {
+            differs: 9,
+            missing: 0,
+            newer: newer.map(|newer| newer.label(&mfp_kms::LIVE)),
+        };
+        for (log, newest, files) in [
+            // The folder says it is at the newest version the list knows, or at one before
+            // it, and its files are others: they are not Nexon's, where the server has
+            // nothing newer, and may be a newer version's, where it has or was not asked.
+            (Some(known), Some(known), differs.clone()),
+            (Some(before), Some(known), differs.clone()),
+            (Some(known), Some(next), unsettled(Some(next))),
+            (Some(known), None, unsettled(None)),
+            // A folder that says nothing of itself is told the same way.
+            (None, Some(known), differs.clone()),
+            (None, Some(next), unsettled(Some(next))),
+            (None, None, unsettled(None)),
+            // No folder is newer than the newest version there is: a mark that names one
+            // is not gone by, and where the list reaches all the server has, no folder is
+            // beyond it.
+            (Some(next), Some(known), differs.clone()),
+            (Some(state(next.version + 1, 1)), Some(next), unsettled(Some(next))),
+            // A line of the log that names no minor version names no state.
+            (Some(state(next.version, 0)), None, unsettled(None)),
+        ] {
+            assert_eq!(placed(&fits_nothing(log, newest)), (None, files), "{log:?} {newest:?}");
+        }
+        // A folder that fits a state the list knows is at that state, whatever its marks say.
+        let mut fits = fits_nothing(Some(next), Some(next));
+        fits.sizes.as_mut().unwrap().at = Some(known);
+        assert_eq!(placed(&fits), (None, Files::At { unread: 708 + 495 }));
+        let mut open = fits_nothing(Some(next), Some(next));
+        open.sizes.as_mut().unwrap().either = vec![before, known];
+        assert_eq!(placed(&open), (None, Files::Either));
+    }
+
+    /// A folder beyond the list is held against nothing: its files neither stop a patch nor
+    /// leave it open, nothing is said of them, and the answer is the one everything else
+    /// comes to.
+    #[test]
+    fn folder_beyond_the_list_takes_the_answer_that_everything_else_comes_to() {
+        let said = |evidence: Evidence| {
+            let verdict = verdict(&evidence);
+            assert!(
+                !verdict.patch_grounds.iter().any(|fact| fact.contains("게임 파일")),
+                "{:?}",
+                verdict.patch_grounds
+            );
+            (verdict.patch, verdict.patch_plain.answer, verdict.patch_plain.reason)
+        };
+        let beyond = || Evidence { files: Files::NotListed, files_by_length: true, ..home() };
+        let reason = |text: &str| text.to_owned();
+        assert_eq!(said(beyond()), (Outlook::Expected, "가능", reason("여유 공간 충분(200GB)")));
+        // As a folder of which no file was compared.
+        let uncompared = Evidence { files: Files::NotCompared, ..beyond() };
+        assert_eq!(verdict(&beyond()), verdict(&uncompared));
+        // The room, the write test and the kind of PC decide as they always do.
+        let tight = Evidence { game: Some(drive("C:", Attached::Disk, "NVMe", 20)), ..beyond() };
+        assert_eq!(said(tight), (Outlook::Unlikely, "확인 불가", reason("여유 공간 20GB(일반 패치는 약 37GB 필요)")));
+        let locked = Evidence { write_test: WriteTest::Failed(Some(5)), ..beyond() };
+        assert_eq!(said(locked), (Outlook::Unlikely, "불가", reason("설치 폴더 쓰기 실패")));
+        let seat = Evidence { files: Files::NotListed, files_by_length: true, ..pc_room_seat(Bus::FIBRE_CHANNEL) };
+        assert_eq!(said(seat), (Outlook::Unknown, "가능", reason("매장 쓰기 공간 부족 시 중단")));
+    }
+
     #[test]
     fn write_test_that_was_left_out_leaves_the_patch_open() {
         let verdict = verdict(&Evidence { write_test: WriteTest::Skipped, ..home() });
         assert_eq!((verdict.kind, verdict.patch), (Kind::Ordinary, Outlook::Unknown));
         // Nothing is said of a folder that was not written to.
-        assert_eq!(verdict.patch_grounds, ["C: 여유 200.0 GB"]);
+        assert_eq!(verdict.patch_grounds, ["C: 여유 200.0GB"]);
     }
 
     #[test]
@@ -2450,14 +2753,14 @@ mod tests {
             plain(&by_length(home())),
             [
                 said("일반 PC", "게임이 이 PC의 디스크에 설치됨"),
-                said("가능", "여유 공간 충분(200 GB)"),
+                said("가능", "여유 공간 충분(200GB)"),
                 said("패치 유지", "이 PC의 디스크에 저장됨"),
             ]
         );
         // With every file read they are said to be sound; with the long ones unread, not.
-        assert_eq!(plain(&home())[1], said("가능", "여유 공간 충분(200 GB) · 게임 파일 정상"));
+        assert_eq!(plain(&home())[1], said("가능", "여유 공간 충분(200GB) · 게임 파일 내용 일치"));
         let partly = Files::At { unread: 248 };
-        assert_eq!(plain(&Evidence { files: partly, ..home() })[1], said("가능", "여유 공간 충분(200 GB)"));
+        assert_eq!(plain(&Evidence { files: partly, ..home() })[1], said("가능", "여유 공간 충분(200GB)"));
 
         // The seat after a run that asked nothing. The careful answer is that it is not
         // told; a player is told that it goes, and the one thing that ends it.
@@ -2466,8 +2769,8 @@ mod tests {
         assert_eq!(
             plain(&unasked),
             [
-                said("노하드 PC방 좌석", "게임 디스크를 매장 서버에서 네트워크로 받아 사용"),
-                said("가능", "매장의 쓰기 공간이 부족하면 중단"),
+                said("노하드 PC방 좌석", "매장 서버의 게임 디스크 사용"),
+                said("가능", "매장 쓰기 공간 부족 시 중단"),
                 said("패치 초기화", "재부팅·자리 이동 시 다시 패치 필요"),
             ]
         );
@@ -2476,81 +2779,85 @@ mod tests {
         // nowhere that shows, nothing is said of a server.
         let probe = probed([1799.0, 1799.0, 106.0, 105.0], [3, 47, 162, 154]);
         let carried = Evidence { landed: Landed::of(&probe, line), ..seat.clone() };
-        assert_eq!(plain(&carried)[1], said("가능", "매장 서버 공간이 부족하면 중단"));
+        assert_eq!(plain(&carried)[1], said("가능", "매장 서버 쓰기 공간 부족 시 중단"));
         for landed in [seats_probe(), steady_probe(20 * GIB), Landed::of(&probed([1799.0; 4], [3, 5, 4, 6]), line)] {
             let seat = Evidence { landed, ..seat.clone() };
-            assert_eq!(plain(&seat)[1], said("가능", "매장의 쓰기 공간이 부족하면 중단"));
+            assert_eq!(plain(&seat)[1], said("가능", "매장 쓰기 공간 부족 시 중단"));
         }
         // A seat that is told by its signs alone is the same seat to a player.
         assert_eq!(plain(&pc_room_seat(Bus::SATA))[0].0, "노하드 PC방 좌석");
         // The test that writes as much as a patch: where it went through, and where it
         // ended short of that, by its own rules or on an error.
         let passed = Evidence { limit: Some(Limit::Passed { written: ROOM_NEEDED }), ..seat.clone() };
-        assert_eq!(plain(&passed)[1], said("가능", "패치 크기만큼 쓰기 확인"));
+        assert_eq!(plain(&passed)[1], said("가능", "패치에 필요한 용량 쓰기 성공"));
         let ended = |halt: Halt| Some(Limit::Stopped { written: 16 * GIB, error: None, halted: Some(halt) });
         let in_memory = Evidence { limit: ended(Halt::Memory), ..seat.clone() };
-        assert_eq!(plain(&in_memory)[1], said("불가", "쓰기 공간 부족(16 GB에서 중단)"));
+        assert_eq!(plain(&in_memory)[1], said("불가", "쓰기 공간 부족(16GB에서 중단)"));
         let failed = Some(Limit::Stopped { written: 21 * GIB, error: Some(112), halted: None });
-        assert_eq!(plain(&Evidence { limit: failed, ..home() })[1], said("불가", "쓰기 공간 부족(21 GB에서 중단)"));
+        assert_eq!(plain(&Evidence { limit: failed, ..home() })[1], said("불가", "쓰기 공간 부족(21GB에서 중단)"));
         // It got slow: nothing was settled, and the answer is the one without the test.
         let slow = Evidence { limit: ended(Halt::Slow), ..seat.clone() };
-        assert_eq!(plain(&slow)[1], said("가능", "매장의 쓰기 공간이 부족하면 중단"));
+        assert_eq!(plain(&slow)[1], said("가능", "매장 쓰기 공간 부족 시 중단"));
 
         // What stops a patch anywhere.
         let missing = Files::Differs { differs: 0, missing: 932 };
-        assert_eq!(plain(&by_length(Evidence { files: missing, ..home() }))[1], said("불가", "게임 파일 없음(932개)"));
+        assert_eq!(plain(&by_length(Evidence { files: missing, ..home() }))[1], said("불가", "게임 파일 932개 누락"));
         let wrong = Files::Differs { differs: 3, missing: 0 };
-        assert_eq!(plain(&Evidence { files: wrong, ..home() })[1], said("불가", "게임 파일이 원본과 다름(3개)"));
+        assert_eq!(plain(&Evidence { files: wrong, ..home() })[1], said("불가", "게임 파일 3개 불일치"));
         let locked = Evidence { write_test: WriteTest::Failed(Some(5)), ..home() };
-        assert_eq!(plain(&locked)[1], said("불가", "설치 폴더에 쓸 수 없음"));
+        assert_eq!(plain(&locked)[1], said("불가", "설치 폴더 쓰기 실패"));
 
         // Too little room for the usual way. Whether the immediate way fits is in the
         // patch file: with the engine's figures for it, it is said; without, it is said
         // that it was not checked, with what is free and what the usual way needs.
         let with_free =
             |gigabytes: u64| Evidence { game: Some(drive("C:", Attached::Disk, "NVMe", gigabytes)), ..home() };
-        assert_eq!(plain(&with_free(20))[1], said("확인 불가", "여유 공간 20 GB(일반 패치는 약 37 GB 필요)"));
+        assert_eq!(plain(&with_free(20))[1], said("확인 불가", "여유 공간 20GB(일반 패치는 약 37GB 필요)"));
         let room = Some(Room { safe: 71 * GIB / 2, immediate: 9 * GIB });
         let by_the_engine = |gigabytes: u64| Evidence { room, ..with_free(gigabytes) };
-        assert_eq!(
-            plain(&by_the_engine(20))[1],
-            said("즉시 패치로 가능", "여유 공간 20 GB(일반 패치는 약 36 GB 필요)")
-        );
-        assert_eq!(plain(&by_the_engine(1))[1], said("불가", "여유 공간 부족(1 GB)"));
-        assert_eq!(plain(&by_the_engine(8))[1], said("불가", "여유 공간 부족(8 GB)"));
+        assert_eq!(plain(&by_the_engine(20))[1], said("즉시 패치로 가능", "여유 공간 20GB(일반 패치는 약 36GB 필요)"));
+        assert_eq!(plain(&by_the_engine(1))[1], said("불가", "여유 공간 부족(1GB)"));
+        assert_eq!(plain(&by_the_engine(8))[1], said("불가", "여유 공간 부족(8GB)"));
         assert_eq!(plain(&by_the_engine(9))[1].0, "즉시 패치로 가능");
-        assert_eq!(plain(&by_the_engine(160))[1], said("가능", "여유 공간 충분(160 GB) · 게임 파일 정상"));
+        assert_eq!(plain(&by_the_engine(160))[1], said("가능", "여유 공간 충분(160GB) · 게임 파일 내용 일치"));
         // A patch that needs less than the one this program reckons with: the engine's
         // figure is the one that counts.
         let small = Evidence { room: Some(Room { safe: 2 * GIB, immediate: GIB }), ..with_free(20) };
         assert_eq!(
             (verdict(&small).patch, plain(&small)[1].clone()),
-            (Outlook::Unlikely, said("가능", "여유 공간 충분(20 GB) · 게임 파일 정상"))
+            (Outlook::Unlikely, said("가능", "여유 공간 충분(20GB) · 게임 파일 내용 일치"))
         );
 
         // What could not be checked, with what kept it from being.
         let unsettled = Files::Unsettled { differs: 40, missing: 0, newer: None };
-        assert_eq!(
-            plain(&Evidence { files: unsettled, ..home() })[1],
-            said("확인 불가", "게임 파일이 알려진 버전과 다름")
-        );
+        assert_eq!(plain(&Evidence { files: unsettled, ..home() })[1], said("확인 불가", "일치하는 게임 버전 없음"));
         let untried = Evidence { write_test: WriteTest::Skipped, ..home() };
-        assert_eq!(plain(&untried)[1], said("확인 불가", "설치 폴더 쓰기 확인 안 함"));
+        assert_eq!(plain(&untried)[1], said("확인 불가", "설치 폴더 쓰기 미실행"));
         // A PC that cannot be told: a drive that could be either, and one sign alone.
         let unclear = Evidence { game: Some(drive("D:", Attached::Unclear, "SAS", 500)), same_drive: false, ..home() };
         assert_eq!(
             plain(&unclear),
             [
-                said("확인 불가", "디스크 종류를 알 수 없음"),
-                said("확인 불가", "디스크 종류를 알 수 없음"),
-                said("확인 불가", "PC 종류를 알 수 없음"),
+                said("확인 불가", "디스크 종류 확인 불가"),
+                said("확인 불가", "디스크 종류 확인 불가"),
+                said("확인 불가", "PC 종류 확인 불가"),
             ]
         );
         let one_sign = Evidence { reads: reads(102.0, 105.0, 0.4), ..home() };
-        assert_eq!(plain(&one_sign)[0], said("확인 불가", "PC방 좌석인지 가릴 근거 부족"));
-        assert_eq!(plain(&one_sign)[1], said("확인 불가", "PC 종류를 알 수 없음"));
+        assert_eq!(plain(&one_sign)[0], said("확인 불가", "PC방 좌석 판정 근거 부족"));
+        assert_eq!(plain(&one_sign)[1], said("확인 불가", "PC 종류 확인 불가"));
         let nowhere = Evidence { install_found: false, game: None, ..home() };
         assert_eq!(plain(&nowhere)[..2], [said("확인 불가", "설치 폴더 없음"), said("확인 불가", "설치 폴더 없음")]);
+        // A drive that could not be looked at, and room on it that could not be read.
+        assert_eq!(
+            plain(&Evidence { game: None, ..home() })[..2],
+            [said("확인 불가", "디스크 정보 확인 실패"), said("확인 불가", "디스크 정보 확인 실패")]
+        );
+        let unread = Drive { free: None, ..drive("C:", Attached::Disk, "NVMe", 0) };
+        assert_eq!(
+            plain(&Evidence { game: Some(unread), ..home() })[1],
+            said("확인 불가", "디스크 여유 공간 확인 실패")
+        );
         // A disk with a restore program: the patch goes through, and whether it stays
         // hangs on how that program is set.
         let programs = Programs { restore: names(&["DFServ.exe"]), ..Programs::default() };
@@ -2558,7 +2865,7 @@ mod tests {
             plain(&Evidence { programs, ..home() }),
             [
                 said("복구 프로그램이 있는 PC", "재부팅 시 변경 내용을 되돌리는 프로그램 실행 중"),
-                said("가능", "여유 공간 충분(200 GB) · 게임 파일 정상"),
+                said("가능", "여유 공간 충분(200GB) · 게임 파일 내용 일치"),
                 said("확인 불가", "복구 프로그램 설정에 따라 다름"),
             ]
         );
@@ -2567,8 +2874,8 @@ mod tests {
         let landed =
             Landed { keeps: Keeps::Volume { letter: "C:".to_owned(), free: Some(31 * GIB) }, ..seats_probe().unwrap() };
         let redirected = plain(&Evidence { landed: Some(landed), ..two_disks });
-        assert_eq!(redirected[0], said("노하드 PC방 좌석", "게임 폴더에 쓴 내용이 다른 곳에 따로 저장됨"));
-        assert_eq!(redirected[1], said("가능", "매장의 쓰기 공간이 부족하면 중단"));
+        assert_eq!(redirected[0], said("노하드 PC방 좌석", "게임 폴더에 쓴 내용이 다른 곳에 저장됨"));
+        assert_eq!(redirected[1], said("가능", "매장 쓰기 공간 부족 시 중단"));
     }
 
     /// The driver of a product that hands a seat its disks is a sign about the PC, as the
@@ -2601,7 +2908,7 @@ mod tests {
         let at = said(Files::At { unread: 1212 });
         assert_eq!((at.kind, at.patch, at.kept), (Kind::Ordinary, Outlook::Expected, Outlook::Expected));
         // Nothing is said of what the files hold: none was read.
-        assert_eq!(at.patch_grounds, ["C: 여유 200.0 GB", "설치 폴더 쓰기 성공"]);
+        assert_eq!(at.patch_grounds, ["C: 여유 200.0GB", "설치 폴더 쓰기 성공"]);
         assert_eq!(said(Files::Either).patch, Outlook::Expected);
         // A file of the wrong length, or one that is not there, stops a patch as surely as
         // a wrong checksum does. That it is the length that differs is said.
@@ -2630,13 +2937,13 @@ mod tests {
         let two_disks = Evidence { game: Some(drive("D:", Attached::Disk, "SATA", 855)), same_drive: false, ..home() };
         let tight = verdict(&Evidence { landed: landed(31), ..two_disks.clone() });
         assert_eq!((tight.kind, tight.patch, tight.kept), (Kind::Diskless, Outlook::Unknown, Outlook::Unlikely));
-        assert_eq!(tight.kind_grounds, ["설치 폴더에 쓴 512 MB만큼 C: 여유 감소"]);
+        assert_eq!(tight.kind_grounds, ["설치 폴더에 쓴 512MB만큼 C: 여유 감소"]);
         // What that drive has free is where the writes go first, and no limit: a seat may
         // pass them on when it is full. It is stated as the figure it is.
-        assert_eq!(tight.patch_grounds, ["쓴 만큼 C: 여유 감소", "C: 여유 31.0 GB"]);
+        assert_eq!(tight.patch_grounds, ["쓴 만큼 C: 여유 감소", "C: 여유 31.0GB"]);
         let roomy = verdict(&Evidence { landed: landed(120), ..two_disks.clone() });
         assert_eq!((roomy.kind, roomy.patch), (Kind::Diskless, Outlook::Unknown));
-        assert_eq!(roomy.patch_grounds[1], "C: 여유 120.0 GB");
+        assert_eq!(roomy.patch_grounds[1], "C: 여유 120.0GB");
         // A probe whose writes stayed where they were written changes nothing.
         let stayed = Some(Landed { keeps: Keeps::Unseen, ..landed(0).unwrap() });
         assert_eq!(verdict(&Evidence { landed: stayed, ..two_disks }).kind, Kind::Ordinary);

@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "mfp-check"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "mfp-engine",
@@ -2305,6 +2305,7 @@ name = "mfp-tools"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "mfp-check",
  "mfp-engine",
  "mfp-kms",
  "tempfile",
