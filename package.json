@@ -1,7 +1,7 @@
 {
   "name": "maple-fast-patch",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Downloads and applies MapleStory (KMS) patches.",
   "type": "module",
   "packageManager": "yarn@1.22.22",

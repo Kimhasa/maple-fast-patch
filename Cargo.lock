@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "maple-fast-patch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mfp-check",
  "mfp-engine",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "mfp-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "fs4",
@@ -2295,14 +2295,14 @@ dependencies = [
 
 [[package]]
 name = "mfp-kms"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "winreg",
 ]
 
 [[package]]
 name = "mfp-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "mfp-check",
