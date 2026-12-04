@@ -1,5 +1,6 @@
 //! What the screen of a site says: the lines of the ready screen, the big figure, the word
-//! in the footer, the line under a finished run, and the one button at the bottom right.
+//! in the footer, the line under a finished run, the one button at the bottom right, and the
+//! immediate way where it is offered for a run that was turned down for room.
 //!
 //! All of it follows from the [`Facts`] of the site, and the page draws it as it comes. The
 //! words are the ones the screen has always used.
@@ -10,9 +11,9 @@ mod tests;
 use serde::Serialize;
 
 use crate::address::file_at;
-use crate::flow::{Facts, Phase};
-use crate::state::{CheckKind, Step};
-use crate::wording::{PUT_BACK_FIRST, UPDATE_FIRST, megabytes, minutes_and_seconds};
+use crate::flow::{Facts, Phase, immediate_room};
+use crate::state::{CheckKind, LastPatch, Step};
+use crate::wording::{PUT_BACK_FIRST, UPDATE_FIRST, immediate_needs, megabytes, minutes_and_seconds};
 
 /// Which of the lines of the ready screen a row is. The page goes by this for what a row
 /// offers beside its words: picking a folder, deleting what a run left, stating where the
@@ -74,6 +75,11 @@ pub(crate) enum ButtonKind {
     Resume,
     /// Tries a run again that failed or was turned down: 다시 시도.
     Retry,
+    /// Chooses the immediate way and tries again a run that went the usual way and was
+    /// turned down for room, where the immediate way has that room: 즉시 패치로 변경. It
+    /// stands where 다시 시도 would, from the moment the run is on the screen as that; see
+    /// [`immediate_offer`].
+    Immediate,
     /// Asks the server again after a check that failed: 다시 시도.
     CheckAgain,
     /// Starts the game: 게임 실행.
@@ -97,6 +103,9 @@ pub(crate) struct Button {
 pub(crate) struct Shown {
     /// The installed version. Right after a run it is the version that run patched to.
     pub(crate) current: Option<String>,
+    /// The last patch this app applied to the folder, after the installed version; see
+    /// [`last_patch`].
+    pub(crate) last_patch: Option<LastPatch>,
     /// The newest version the server has for the folder, when that is known. What the
     /// footer says of the install being up to date goes by the same; see
     /// [`Facts::unanswered`].
@@ -117,6 +126,11 @@ pub(crate) struct Shown {
     /// The line under a finished run.
     pub(crate) summary: Option<String>,
     pub(crate) button: Button,
+    /// The immediate way, where it is offered for the run on the screen: the line the dialog
+    /// of the run adds, which says what that way asks the drive to have free. The dialog
+    /// offers it beside its 확인, and the big button takes it; see [`immediate_offer`]. Once
+    /// the screen of a run shows it, it can go, and it never comes to a screen that did not.
+    pub(crate) immediate_offer: Option<String>,
 }
 
 /// What the screen says, given everything that is known of the site.
@@ -137,8 +151,10 @@ pub(crate) fn shown(facts: &Facts) -> Shown {
     // are, and it is no bad news. What is in the way, a folder being put back, and a run
     // that is at work or has ended go on saying their own.
     let told_to_update = facts.outdated && ready && !troubled && !putting_back;
+    let current = current(facts);
     Shown {
-        current: current(facts),
+        last_patch: last_patch(facts, current.as_deref()),
+        current,
         latest: facts.latest.map(str::to_owned),
         address: address(facts),
         rows: rows(facts),
@@ -152,7 +168,29 @@ pub(crate) fn shown(facts: &Facts) -> Shown {
             || facts.phase == Phase::Stopping,
         summary: summary(facts),
         button: button(facts),
+        immediate_offer: immediate_offer(facts).map(immediate_needs),
     }
+}
+
+/// What the immediate way asks the drive to have free, and what the drive has free, where
+/// that way is offered for the run on the screen.
+///
+/// It is offered for a run that went the usual way and was turned down for room alone, and
+/// is on the screen as that: where the last look finds that the immediate way has the room
+/// the usual way is short of on a drive that takes it, and that nothing else is in the way.
+/// Not where what a run needs is not known yet, and not for a folder that a run left partly
+/// new: that one goes the immediate way already. The look measures the patch a check found,
+/// so a run of a patch at an address the user gave is offered nothing; see
+/// [`immediate_room`].
+///
+/// Whether it is offered is decided as the run ends, and the offer only lapses from there
+/// (see [`Flow::decide_offer`](crate::flow::Flow::decide_offer)): 다시 시도 on a screen that
+/// shows it never turns into the button that chooses the other way. Whatever the user does,
+/// the way stays the one they chose until they choose the other: taking the offer is choosing
+/// it.
+fn immediate_offer(facts: &Facts) -> Option<(u64, u64)> {
+    let run = facts.run.filter(|run| facts.phase == Phase::Failed && run.offered)?;
+    immediate_room(run, facts.status, facts.target())
 }
 
 fn address(facts: &Facts) -> String {
@@ -163,6 +201,21 @@ fn address(facts: &Facts) -> String {
 fn current(facts: &Facts) -> Option<String> {
     let patched_to = facts.run.filter(|_| facts.phase == Phase::Done).and_then(|run| run.label.clone());
     patched_to.or_else(|| facts.status.and_then(|status| status.version.clone()))
+}
+
+/// The last patch this app applied to the folder, where the last look found a record of
+/// one that says where it led, with that version where it is another than `current`, the
+/// version the line shows. The time alone says that the patch led to the version on the
+/// line, so a patch of which that is not known (at an address the user gave that is none of
+/// the client's own) is not shown.
+///
+/// A run that has just finished says how it went under it, and nothing here: the look that
+/// finds the record it wrote comes a moment after it.
+fn last_patch(facts: &Facts, current: Option<&str>) -> Option<LastPatch> {
+    let last = facts.status.filter(|_| facts.phase != Phase::Done)?.last_patch.clone()?;
+    let led_to = last.version?;
+    let version = (Some(led_to.as_str()) != current).then_some(led_to);
+    Some(LastPatch { version, at: last.at })
 }
 
 /// The lines of the ready screen: the checks, a quiet one only when it has failed, then
@@ -224,7 +277,7 @@ fn status(facts: &Facts) -> String {
         Phase::Failed if run.is_some_and(|run| run.refused) => "패치 불가",
         Phase::Failed => "패치 실패",
         Phase::Stopping if run.is_some_and(|run| run.leaving) => "종료 대기",
-        Phase::Stopping => "일시정지 대기",
+        Phase::Stopping => "일시 정지 대기",
         // A download that has brought nothing for a while.
         Phase::Starting | Phase::Running if facts.quiet && run.is_some_and(|run| run.step == Some(Step::Download)) => {
             "다운로드 응답 대기"
@@ -295,7 +348,13 @@ fn button(facts: &Facts) -> Button {
         return Button { kind, enabled: able, primary: able && !facts.blocked() };
     }
     if facts.phase.halted() {
-        let kind = if facts.phase == Phase::Paused { ButtonKind::Resume } else { ButtonKind::Retry };
+        // A run the usual way that was turned down for room would be turned down again for
+        // it: where the immediate way has that room, the button takes that way instead.
+        let kind = match facts.phase {
+            Phase::Paused => ButtonKind::Resume,
+            _ if immediate_offer(facts).is_some() => ButtonKind::Immediate,
+            _ => ButtonKind::Retry,
+        };
         let able = !facts.checking_files;
         return Button { kind, enabled: able, primary: able };
     }

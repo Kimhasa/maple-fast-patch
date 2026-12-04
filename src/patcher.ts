@@ -17,11 +17,13 @@ import {
   diagnoseAgain,
   discardLeftovers,
   dismissRun,
+  failureReport,
   launchGame,
   onSaid,
   onShown,
   openBugReportPage,
   openDownloadPage,
+  openNoticePage,
   openReleasePage,
   pickInstallDir,
   resetInstallDir,
@@ -29,6 +31,7 @@ import {
   runReport,
   setSettings,
   startFileCheck,
+  startImmediatePatch,
   startPatch,
   startPatchAt,
   stopFileCheck,
@@ -41,6 +44,7 @@ import {
   type AppView,
   type AppWord,
   type Checking,
+  type Figures,
   type Progress,
   type Refusal,
   type ServerId,
@@ -67,6 +71,11 @@ export type State = {
   /** The page that is open. `null` until it is settled where the app opens. */
   page: Page | null;
   /**
+   * The client whose tab the page of the PC has open, and comes back to when it is opened
+   * again: the one chosen there last, or the one whose page opened it on its own tab.
+   */
+  tab: ServerId;
+  /**
    * The dialog that is open. The "closing" one is the backend's: it is open while a run
    * says that the window was closed on it, and the backend is given the answer.
    */
@@ -75,8 +84,18 @@ export type State = {
   question: { message: string; yes: () => void } | null;
   /** What the "address" dialog is for: whose patch, and what stands in its field. */
   address: { server: ServerId; value: string } | null;
-  /** What the "failed" dialog says: a headline, the reason, and any further lines. */
-  failure: { title: string; message: string | null; details: string[] } | null;
+  /**
+   * What the "failed" dialog says: a headline, the reason, and any further lines. Of a run that
+   * failed, or was turned down once it had begun, also whose run that was and the number its
+   * failure was shown with, by which what is copied of it is asked for. Of anything else, that
+   * is `null`: a start that was turned down before any run began, say.
+   */
+  failure: {
+    title: string;
+    message: string | null;
+    details: string[];
+    of: { server: ServerId; id: number } | null;
+  } | null;
   /**
    * The start that was turned down for what is in the way: whose it was, and what the
    * backend said was in the way. The "blocked" dialog says that until the page lists it.
@@ -84,6 +103,11 @@ export type State = {
   blocked: { server: ServerId; messages: string[] } | null;
   /** How the finished run went was just copied; the button that copies it says so for a moment. */
   copied: boolean;
+  /**
+   * The text of a run that failed was just asked to be copied: of which failure, and whether it
+   * got to the clipboard. The buttons that copy it say so for a moment.
+   */
+  failureCopied: { server: ServerId; id: number; copied: boolean } | null;
   /** The client whose report of the PC was just copied; the button that copies it says so for a moment. */
   reportCopied: ServerId | null;
   /** How far each check of a client's game files is that is at work and has said so. */
@@ -97,12 +121,14 @@ export type State = {
 let state: State = {
   app: { sites: [], settings: defaultSettings, update: null, running: null },
   page: opensOn,
+  tab: "live",
   dialog: "none",
   question: null,
   address: null,
   failure: null,
   blocked: null,
   copied: false,
+  failureCopied: null,
   reportCopied: null,
   checks: [],
   speed: 0,
@@ -194,12 +220,37 @@ export function view(s: State) {
   /** What is in the way of the start that was turned down, a sentence each. */
   const listed = inTheWayOf(sites.find((site) => site.server === s.blocked?.server));
   const inTheWay = listed.length > 0 ? listed : (s.blocked?.messages ?? []);
+  /**
+   * The immediate way, where the backend offers it for the run the "failed" dialog is of, while
+   * that run is the one on its client's screen: whose run it is, the line the dialog adds, and
+   * whether the button that takes it can be pressed, as the one at the bottom right of that
+   * client's page can.
+   */
+  const of = s.failure?.of ?? null;
+  const failedSite = of && sites.find((site) => site.server === of.server);
+  const offer =
+    of && failedSite?.immediateOffer && failedSite.run?.failure?.id === of.id
+      ? {
+          server: of.server,
+          line: failedSite.immediateOffer,
+          enabled: failedSite.button.enabled && failedSite.locked === null,
+        }
+      : null;
   const run = site?.phase === "running" ? site.run : null;
   const moving = run !== null && s.speed > 0;
   /** The download speed, when there is one worth showing. */
   const downloadSpeed = moving && run.step === "download" ? s.speed : null;
   /** Seconds the building of the new files still needs. */
   const remaining = moving && run.step === "rebuild" ? s.left : null;
+  /**
+   * The bars of the run on the page, in whole percent: how far the file its line names has got,
+   * where that file's own bytes are counted, and how far the whole run is. The ready screen has
+   * none. Its line along the top of the footer says how far a run had come that is to be gone on with.
+   */
+  const bars =
+    site === null || site.phase === "ready"
+      ? null
+      : { file: site.run?.file ? share(site.run.file) : null, whole: Math.floor(site.percent ?? 0) };
 
   return {
     page,
@@ -210,9 +261,16 @@ export function view(s: State) {
     tightRows,
     tightestRows,
     inTheWay,
+    offer,
     downloadSpeed,
     remaining,
+    bars,
   };
+}
+
+/** How much of a file is done, in whole percent: 100 only once all of it is, as a file of no length is. */
+function share({ done, total }: Figures) {
+  return done >= total ? 100 : Math.min(99, Math.floor((done * 100) / total));
 }
 
 /**
@@ -251,7 +309,8 @@ function heard(site: SiteView) {
   const failure = site.run?.failure ?? null;
   if (failure !== null && failure.id > (failuresShown.get(site.server) ?? 0)) {
     failuresShown.set(site.server, failure.id);
-    set({ failure, dialog: "failed" });
+    const { id, ...said } = failure;
+    set({ failure: { ...said, of: { server: site.server, id } }, dialog: "failed" });
   }
 }
 
@@ -291,8 +350,8 @@ function progressed(progress: Progress) {
     pace = [{ at, bytes: progress.worked }];
   }
   heardAt = at;
-  const { percent, step, done, total, worked, activity } = progress;
-  const told ={ ...site, percent, run: { ...site.run, step, done, total, worked, activity } };
+  const { percent, step, done, total, worked, activity, file } = progress;
+  const told = { ...site, percent, run: { ...site.run, step, done, total, worked, activity, file } };
   set({
     app: { ...state.app, sites: state.app.sites.map((known) => (known === site ? told : known)) },
     speed: paced ? state.speed : 0,
@@ -325,18 +384,46 @@ async function sync() {
 }
 
 /**
- * Shows that something other than a patch run went wrong. A reason that says no more than
- * the headline does is not said a second time.
+ * Shows that something other than a patch run went wrong, and what can be said of `reason`,
+ * what it was turned down with. The backend's commands turn a request down with a sentence for
+ * the player, in Korean, which is said under the headline unless it says no more than the
+ * headline does. Anything else is in the words of the system or of the call on its way to the
+ * backend (a plain string from Tauri, an Error), which help nobody on the screen: of that only
+ * the number the system gave the error is said, where it gave one, as the dialog of a run says
+ * it: `오류 5`.
  */
 function report(title: string, reason: unknown) {
-  const said = String(reason);
-  set({ failure: { title, message: said === title ? null : said, details: [] }, dialog: "failed" });
+  const code = /\(os error (-?\d+)\)/.exec(String(reason))?.[1];
+  const sentence = code === undefined && typeof reason === "string" && /[가-힣]/.test(reason) ? reason : null;
+  set({
+    failure: {
+      title,
+      message: sentence === title ? null : sentence,
+      details: code === undefined ? [] : [`오류 ${code}`],
+      of: null,
+    },
+    dialog: "failed",
+  });
 }
 
 /** Opens a page. Whatever dialog is open is closed with it, as by its own button. */
 export function openPage(page: Page) {
   closeDialog();
   set({ page });
+}
+
+/** Opens the tab of `server` on the page of the PC. */
+export function showTab(server: ServerId) {
+  set({ tab: server });
+}
+
+/**
+ * Opens the page of the PC on the tab of `server`: its own page asked for what was found
+ * there. The page begins, as always, with the answers.
+ */
+export function openDiagnosis(server: ServerId) {
+  showTab(server);
+  openPage("diagnosis");
 }
 
 /** Asks the server again right away, after a check that failed. */
@@ -350,22 +437,24 @@ const isRefusal = (reason: unknown): reason is Refusal =>
 
 /**
  * Waits for a start that was asked of the backend for `server`, and shows why when no run
- * was begun. The backend looks at the folder first, and decides.
+ * was begun. The backend looks at the folder first, and decides. A start that is turned down
+ * because a run is at work is said only where `busySaid` asks for it: elsewhere it is a button
+ * that was pressed twice.
  */
-async function begun(server: ServerId, asked: Promise<void>) {
+async function begun(server: ServerId, asked: Promise<void>, busySaid = false) {
   try {
     await asked;
   } catch (reason) {
     // Something else than one of the backend's refusals (a plain string from Tauri, an
-    // Error): the start cannot go on, said as the backend says that, with what came as the
-    // reason under it.
+    // Error): the start cannot go on, said as the backend says that, with the number of the
+    // error under it where the system gave one.
     if (!isRefusal(reason)) {
       report("패치를 진행할 수 없습니다.", reason);
       return;
     }
     const refusal = reason;
     // A run is at work already: the button was pressed twice.
-    if (refusal.kind === "busy") return;
+    if (refusal.kind === "busy" && !busySaid) return;
     if (refusal.kind === "blocked") {
       set({ blocked: { server, messages: refusal.messages }, dialog: "blocked" });
       return;
@@ -382,7 +471,7 @@ async function begun(server: ServerId, asked: Promise<void>) {
     // Nothing was tried and nothing failed. What is in the way is the headline itself, as
     // it is when the ready screen says what is in the way.
     const [title, ...rest] = refusal.messages.join("\n").split("\n");
-    set({ failure: { title, message: rest.join("\n") || null, details: [] }, dialog: "failed" });
+    set({ failure: { title, message: rest.join("\n") || null, details: [], of: null }, dialog: "failed" });
   }
 }
 
@@ -473,11 +562,35 @@ async function discardNow(server: ServerId, confirmed: boolean) {
 export async function copyReport(server: ServerId) {
   const text = await runReport(server).catch(() => null);
   if (text === null || !(await copyText(text))) {
-    set({ failure: { title: "측정 결과를 복사할 수 없습니다.", message: null, details: [] }, dialog: "failed" });
+    const failure = { title: "측정 결과를 복사할 수 없습니다.", message: null, details: [], of: null };
+    set({ failure, dialog: "failed" });
     return;
   }
   set({ copied: true });
   setTimeout(() => set({ copied: false }), 2000);
+}
+
+/**
+ * Copies what the backend says of the run of `server` that failed as the failure numbered `id`
+ * to the clipboard, as text to send on. The buttons that copy it say for a moment whether it
+ * got there.
+ */
+export async function copyFailure(server: ServerId, id: number) {
+  const text = await failureReport(server, id).catch(() => null);
+  const said = { server, id, copied: text !== null && (await copyText(text)) };
+  set({ failureCopied: said });
+  setTimeout(() => {
+    if (state.failureCopied === said) set({ failureCopied: null });
+  }, 2000);
+}
+
+/**
+ * What a button that copies the text of failure `id` of `server` says, where `said` is what the
+ * state has of the last copy: what the button does, or for a moment how that went.
+ */
+export function copyFailureWord(said: State["failureCopied"], server: ServerId, id: number) {
+  if (said === null || said.server !== server || said.id !== id) return "오류 결과 복사";
+  return said.copied ? "복사 완료" : "복사 실패";
 }
 
 /** Has the PC checked again for `server`: what kind of PC it is, and what a patch is to expect on it. */
@@ -517,6 +630,11 @@ export function reportBug() {
   openBugReportPage().catch(() => {});
 }
 
+/** Opens Nexon's notice of the maintenance on the page of `server`. Where it does not open, nothing is said. */
+export function openNotice(server: ServerId) {
+  openNoticePage(server).catch(() => {});
+}
+
 export async function launch(server: ServerId) {
   if (launching) return;
   launching = true;
@@ -547,10 +665,10 @@ export function downloadUpdate() {
   return pageOpened(openReleasePage());
 }
 
-/** Turns one of the settings on or off. */
-export async function setSetting(name: keyof Settings, on: boolean) {
+/** Turns one of the settings on or off, or makes the choice one of them is. */
+export async function setSetting<Name extends keyof Settings>(name: Name, value: Settings[Name]) {
   const before = state.app.settings[name];
-  const wanted = { ...state.app.settings, [name]: on };
+  const wanted = { ...state.app.settings, [name]: value };
   set({ app: { ...state.app, settings: wanted } });
   try {
     // What was set is kept. Where it calls for a question, the backend has the page ask
@@ -562,6 +680,40 @@ export async function setSetting(name: keyof Settings, on: boolean) {
     // Only this one goes back: another may have been set meanwhile, and stays as it is.
     set({ app: { ...state.app, settings: { ...state.app.settings, [name]: before } } });
     report("설정을 저장할 수 없습니다.", reason);
+  }
+}
+
+/**
+ * What the pointer is told of the buttons that take the immediate way where it is offered: a
+ * run of it that stops once it has begun replacing files cannot put the old version back, and
+ * is finished by taking it up again. Said as the README says it.
+ */
+export const immediateWarning = "파일 교체 시작 후 중단 시 이전 버전 복구 불가";
+/** What the pointer is told of the immediate way where the way of patching is chosen. */
+export const immediateHint = "여유 공간 부족 시 사용 · " + immediateWarning;
+
+/** The immediate way is being taken: a second press does nothing until the first is answered. */
+let takingImmediate = false;
+
+/**
+ * Takes the immediate way the backend offers for the run of `server` that went the usual way and
+ * was turned down for room: as choosing 즉시 패치 where the way of patching is chosen and then
+ * pressing the button would. The backend keeps the choice, for every client, and begins the run
+ * before anything else goes by it; a choice it could not keep begins nothing, and it then tells
+ * the page the way that is kept. The dialog the offer was made in is answered by it.
+ *
+ * A start that is turned down because a run is at work says so: the run that took the turn may
+ * be the other client's.
+ */
+export async function startImmediate(server: ServerId) {
+  if (takingImmediate) return;
+  takingImmediate = true;
+  closeDialog();
+  set({ app: { ...state.app, settings: { ...state.app.settings, immediate: true } } });
+  try {
+    await begun(server, startImmediatePatch(server), true);
+  } finally {
+    takingImmediate = false;
   }
 }
 

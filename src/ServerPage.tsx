@@ -1,9 +1,9 @@
-import type { ButtonKind, Row, ServerId, Settings, SiteView } from "./types";
+import type { ButtonKind, LastPatch, Row, ServerId, Settings, SiteView } from "./types";
 import Icon from "./Icon";
 import * as patcher from "./patcher";
 
-const megabytes = (bytes: number) => `${Math.round(bytes / (1 << 20)).toLocaleString()} MB`;
-/** Below this a download speed would read "0.0 MB/s", which says nothing; it is left out. */
+const megabytes = (bytes: number) => `${Math.round(bytes / (1 << 20)).toLocaleString()}MB`;
+/** Below this a download speed would read "0.0MB/s", which says nothing; it is left out. */
 const SHOWN_SPEED = 0.05 * (1 << 20);
 
 /**
@@ -19,6 +19,13 @@ const stamp = (at: number) => {
   const day = `${on.getFullYear()}.${two(on.getMonth() + 1)}.${two(on.getDate())}`;
   return `${day} ${two(on.getHours())}:${two(on.getMinutes())}`;
 };
+/**
+ * The last patch this app applied, as the line of the installed version says it after the version:
+ * `최근 패치 · 2026.11.27 01:19 · 완료`, with the version it led to before the time where the
+ * backend gives one.
+ */
+const lastPatched = ({ version, at }: LastPatch) =>
+  ["최근 패치", ...(version === null ? [] : [version]), stamp(at), "완료"].join(" · ");
 
 /** The angular marks on the main button: play, pause, and the arrow of a download. */
 const marks = {
@@ -42,7 +49,7 @@ function Mark({ shape }: { shape: keyof typeof marks }) {
  */
 const ways: [boolean, string, string?][] = [
   [false, "일반 패치"],
-  [true, "즉시 패치", "여유 공간이 부족할 때 사용합니다. 중단하면 되돌릴 수 없습니다."],
+  [true, "즉시 패치", patcher.immediateHint],
 ];
 
 type Props = {
@@ -51,15 +58,22 @@ type Props = {
   settings: Settings;
   /** How the finished run went was just copied. */
   copied: boolean;
+  /** How the text of a run that failed was last copied, for a moment. */
+  failureCopied: patcher.State["failureCopied"];
   /** A dialog is over the page: nothing on it takes the pointer or the keyboard. */
   inert: boolean;
 };
 
 /** The page of one client, as the backend says it: what is known of the game, the run, and the one button. */
-export default function ServerPage({ site, v, settings, copied, inert }: Props) {
+export default function ServerPage({ site, v, settings, copied, failureCopied, inert }: Props) {
   const { server, phase, run, lamp, percent } = site;
   /** A run that has ended is on the page: stopped before it was done, or finished. */
   const ended = phase === "paused" || phase === "failed" || phase === "done";
+  /**
+   * The run on the page failed, or was turned down once it had begun. A run that went back to the
+   * ready screen is kept there only for that.
+   */
+  const failure = phase === "failed" || phase === "ready" ? (run?.failure ?? null) : null;
   /** A folder that is partly new is finished the way it was begun, whatever is chosen. */
   const immediate = site.halfPatched || settings.immediate;
 
@@ -71,6 +85,7 @@ export default function ServerPage({ site, v, settings, copied, inert }: Props) 
           <>
             <p className="ver">
               현재 버전: <b>{site.current ?? "-"}</b>
+              {site.lastPatch && <span className="at">{lastPatched(site.lastPatch)}</span>}
             </p>
             <p className="ver">
               최신 버전: <b>{site.latest ?? "-"}</b>
@@ -83,6 +98,12 @@ export default function ServerPage({ site, v, settings, copied, inert }: Props) 
                   {lamp.open ? "접속 가능" : !lamp.season ? "운영 기간 아님" : lamp.extended ? "연장 점검 중" : "점검 중"}
                 </b>
                 {lamp.until && <span className="at">{lamp.until} 종료 예정</span>}
+                {lamp.starts && <span className="at">{lamp.starts} 시작 예정</span>}
+                {lamp.notice && (
+                  <button className="mini" onClick={() => patcher.openNotice(server)}>
+                    점검 공지
+                  </button>
+                )}
               </p>
             )}
           </>
@@ -128,17 +149,27 @@ export default function ServerPage({ site, v, settings, copied, inert }: Props) 
             )}
           </div>
         ) : (
-          <p className="activity">{site.summary ?? run?.activity}</p>
+          v.bars && (
+            <div className="bars">
+              <p className="activity">{site.summary ?? run?.activity}</p>
+              {v.bars.file !== null && <Bar key={run?.activity} label="현재" share={v.bars.file} />}
+              <Bar label="전체" share={v.bars.whole} />
+            </div>
+          )
         )}
       </main>
 
-      <div className="line">
-        <i style={{ width: `${percent ?? 0}%` }} />
-      </div>
+      {v.bars === null && (
+        <div className="line patch">
+          <i style={{ width: `${percent ?? 0}%` }} />
+        </div>
+      )}
 
       <footer className="foot" inert={inert}>
         <div className="st">
-          <b className={percent === null ? "none" : undefined}>{percent === null ? "-" : `${Math.floor(percent)}%`}</b>
+          {v.bars === null && (
+            <b className={percent === null ? "none" : undefined}>{percent === null ? "-" : `${Math.floor(percent)}%`}</b>
+          )}
           <span className={`status ${site.statusBad ? "bad" : ""}`}>
             {site.busy && (
               <i className="spin">
@@ -155,21 +186,33 @@ export default function ServerPage({ site, v, settings, copied, inert }: Props) 
                 {copied ? "복사 완료" : "측정 결과 복사"}
               </button>
             )}
+            {failure && (
+              <button className="mini copy" onClick={() => patcher.copyFailure(server, failure.id)}>
+                {patcher.copyFailureWord(failureCopied, server, failure.id)}
+              </button>
+            )}
             <button className="mini" onClick={() => patcher.backToReady(server)}>
               처음으로
             </button>
           </div>
+        ) : phase === "ready" ? (
+          failure && (
+            <div className="sz">
+              <button className="mini copy" onClick={() => patcher.copyFailure(server, failure.id)}>
+                {patcher.copyFailureWord(failureCopied, server, failure.id)}
+              </button>
+            </div>
+          )
         ) : (
-          phase !== "ready" &&
           run !== null &&
           run.total > 0 && (
             <div className="sz">
               {v.downloadSpeed !== null && v.downloadSpeed >= SHOWN_SPEED && (
-                <span className="rate">{(v.downloadSpeed / (1 << 20)).toFixed(1)} MB/s</span>
+                <span className="rate">{(v.downloadSpeed / (1 << 20)).toFixed(1)}MB/s</span>
               )}
               {v.remaining !== null && <span className="rate">남은 시간 {duration(v.remaining)}</span>}
               <span>{megabytes(run.done)}</span>
-              <i>|</i>
+              <i>/</i>
               <em>{megabytes(run.total)}</em>
             </div>
           )
@@ -177,6 +220,22 @@ export default function ServerPage({ site, v, settings, copied, inert }: Props) 
         <MainButton site={site} />
       </footer>
     </>
+  );
+}
+
+/**
+ * One bar of the run on the page: what it measures, how far it is in whole percent, and the bar,
+ * which runs to the right edge of the page. The bar of a file begins anew with each file.
+ */
+function Bar({ label, share }: { label: string; share: number }) {
+  return (
+    <div className="bar" role="progressbar" aria-label={label} aria-valuenow={share}>
+      <span>{label}</span>
+      <b>{share}%</b>
+      <i>
+        <b style={{ width: `${share}%` }} />
+      </i>
+    </div>
   );
 }
 
@@ -215,17 +274,29 @@ function RowValue({ row, site }: { row: Row; site: SiteView }) {
           </button>
           {site.customDir && (
             <button className="mini" onClick={() => patcher.findFolder(server)}>
-              게임 찾기
+              설치 경로 다시 찾기
             </button>
           )}
         </>
+      )}
+      {row.kind === "diagnosis" && (
+        <button className="mini" onClick={() => patcher.openDiagnosis(server)}>
+          검사 결과 보기
+        </button>
       )}
     </>
   );
 }
 
-/** What the one button at the bottom right is called, its mark, and what a press does, for each thing it can be. */
-const buttons: Record<ButtonKind, { label: string; mark?: keyof typeof marks; press: (server: ServerId) => void }> = {
+/**
+ * What the one button at the bottom right is called, its mark, what a press does, and what the
+ * pointer is told of it, for each thing it can be. The one that takes the immediate way is told
+ * only what cannot be undone of it: it is offered where the usual way was short of room.
+ */
+const buttons: Record<
+  ButtonKind,
+  { label: string; mark?: keyof typeof marks; press: (server: ServerId) => void; hint?: string }
+> = {
   install: { label: "게임 다운로드", press: patcher.download },
   checkAgain: { label: "다시 시도", press: patcher.checkAgain },
   launch: { label: "게임 실행", press: patcher.launch },
@@ -233,10 +304,11 @@ const buttons: Record<ButtonKind, { label: string; mark?: keyof typeof marks; pr
   download: { label: "다운로드", mark: "download", press: patcher.start },
   resume: { label: "이어하기", mark: "play", press: patcher.start },
   retry: { label: "다시 시도", mark: "play", press: patcher.start },
+  immediate: { label: "즉시 패치로 변경", mark: "play", press: patcher.startImmediate, hint: patcher.immediateWarning },
   pause: { label: "일시정지", mark: "pause", press: patcher.pause },
 };
 /** The buttons that start a patch. */
-const starts: ButtonKind[] = ["download", "resume", "retry"];
+const starts: ButtonKind[] = ["download", "resume", "retry", "immediate"];
 
 /**
  * The one button at the bottom right. Which it is follows from where things stand, and the
@@ -245,11 +317,12 @@ const starts: ButtonKind[] = ["download", "resume", "retry"];
  */
 function MainButton({ site }: { site: SiteView }) {
   const { kind, enabled, primary } = site.button;
-  const { label, mark, press } = buttons[kind];
+  const { label, mark, press, hint } = buttons[kind];
   const held = site.locked !== null && starts.includes(kind);
   return (
     <button
       className={`act ${primary && !held ? "go" : ""}`}
+      title={hint}
       onClick={() => press(site.server)}
       disabled={!enabled || held}
     >

@@ -5,11 +5,20 @@ export type ServerId = "live" | "test";
 
 type Step = "download" | "verifyPatch" | "verifyInstall" | "trial" | "rebuild" | "apply";
 
+/**
+ * Which notifications about patches are shown: that a patch has been registered, that a run
+ * is done, and that a run failed or was turned down once it had begun. All of them, only
+ * those that say a run failed, or none.
+ */
+export type PatchAlert = "all" | "failures" | "off";
+
 export type Settings = {
   /** Apply a patch as soon as one is found, without waiting for the button. */
   autoPatch: boolean;
   /** Say so when the game's maintenance has begun, has been extended or is over. */
   maintenanceAlert: boolean;
+  /** Which notifications about patches are shown. */
+  patchAlert: PatchAlert;
   /** Start the game by itself once a patch is done and the game can be played. */
   autoStart: boolean;
   /** Close this app when it has started the game. */
@@ -34,22 +43,48 @@ type Update = {
  * maintenance Nexon's service does not list, as the test world's, there is none while
  * nothing is known to be in the way.
  */
-type Lamp = {
+export type Lamp = {
   /** No maintenance is underway. */
   open: boolean;
   /** The maintenance underway has been extended. */
   extended: boolean;
   /** When the maintenance underway is planned to end, as a clock shows it; `null` once that time has passed. */
   until: string | null;
+  /**
+   * When the next maintenance that is announced is planned to begin, written as `until` is:
+   * the time alone on the day itself, with the date before it on another day. `null` while one
+   * is underway, and while none is announced.
+   */
+  starts: string | null;
+  /**
+   * A maintenance is announced or underway, and its notice can be opened: Nexon's notice of it,
+   * or the client's board of notices where the backend knows of none.
+   */
+  notice: boolean;
   /** The game is within one of its operating periods. Between two of them the test world is closed altogether. */
   season: boolean;
+};
+
+/**
+ * The last run of this app that finished applying a patch to the install folder, as long as the
+ * folder is as that run left it. Of each client's own folder.
+ */
+export type LastPatch = {
+  /**
+   * The version the patch led to, where it is not the one the line shows already. A patch of which
+   * that is not known is not said at all.
+   */
+  version: string | null;
+  /** When the run finished, in milliseconds since 1970. */
+  at: number;
 };
 
 /** One line of the ready screen. The page goes by `kind` for what the line offers beside its words. */
 export type Row = {
   /**
    * A line of kind `way` is shown on the page's own line for the choice of the way of patching.
-   * One of kind `diagnosis` says what kind of PC this is, where it is no ordinary one.
+   * One of kind `diagnosis` says what kind of PC this is, where it is no ordinary one, and
+   * opens the page of the PC on this client's tab.
    */
   kind: "folder" | "running" | "writable" | "space" | "recovery" | "way" | "leftover" | "patchFile" | "diagnosis";
   label: string;
@@ -59,6 +94,12 @@ export type Row = {
   /** For a check that did not pass: what is wrong, as the sentence a dialog shows. */
   message: string;
 };
+
+/**
+ * How far the file a run names has got, in bytes: the patch file while it is downloaded or
+ * checked, and each new game file as it is built. A file of no length is whole.
+ */
+export type Figures = { done: number; total: number };
 
 /** What the screen says once of a run that failed or was turned down. */
 type Failure = { id: number; title: string; message: string | null; details: string[] };
@@ -77,6 +118,12 @@ export type Run = {
   worked: number;
   /** What the run is working on, as in "생성 중: Map001.wz". */
   activity: string;
+  /**
+   * How far the file `activity` names has got. `null` where no file's own bytes are counted:
+   * while the game's files are checked, many at once, and while new files are put in place;
+   * and once the run has ended.
+   */
+  file: Figures | null;
   failure: Failure | null;
 };
 
@@ -112,11 +159,16 @@ export type Diagnosis = {
   report: string;
 };
 
+/**
+ * `immediate` stands where `retry` would, for a run that went the usual way and was turned down
+ * for room where the immediate way has that room: it chooses that way and tries again.
+ */
 export type ButtonKind =
   | "install"
   | "download"
   | "resume"
   | "retry"
+  | "immediate"
   | "checkAgain"
   | "launch"
   | "gameRunning"
@@ -130,6 +182,11 @@ export type SiteView = {
   /** What the game is called. */
   title: string;
   current: string | null;
+  /**
+   * The last patch this app applied to the folder, said after the installed version. A run that has
+   * just finished says how it went under it instead.
+   */
+  lastPatch: LastPatch | null;
   latest: string | null;
   /**
    * The address the user is given to begin from when they state where the patch is: that of
@@ -159,6 +216,13 @@ export type SiteView = {
   /** The line under a finished run. */
   summary: string | null;
   button: { kind: ButtonKind; enabled: boolean; primary: boolean };
+  /**
+   * The immediate way, where it is offered for the run on the screen, which went the usual way
+   * and was turned down for room: the line its dialog adds, which says what that way needs.
+   * The dialog offers that way beside its 확인, and the button takes it. It is there from the
+   * moment the run is on the screen as one turned down, or never: it can go, and does not come.
+   */
+  immediateOffer: string | null;
   /** Whose run keeps this one from starting. */
   locked: ServerId | null;
   /** What the diagnosis of the PC says for this client; `null` where it has no install folder. */
@@ -179,6 +243,7 @@ export type Progress = {
   total: number;
   worked: number;
   activity: string;
+  file: Figures | null;
 };
 
 /** How far the check of a client's game files is, in bytes read of those there are to read. */
@@ -199,6 +264,7 @@ export type Refusal = {
 export const defaultSettings: Settings = {
   autoPatch: false,
   maintenanceAlert: true,
+  patchAlert: "all",
   autoStart: false,
   exitAfterStart: false,
   background: false,

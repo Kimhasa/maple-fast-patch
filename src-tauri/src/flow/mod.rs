@@ -21,7 +21,7 @@ use serde::Serialize;
 pub(crate) use self::close::{AtClose, CloseAnswer, OnClose, on_close};
 use crate::offer::{CheckEnd, Checked};
 use crate::state::{Availability, CheckKind, Status, Step, Target};
-use crate::wording::NO_FOLDER;
+use crate::wording::{NO_FOLDER, RUN_AT_WORK};
 
 /// How often the install folder is looked at, and how often while nobody can see the window
 /// and nothing is in the way that might go away.
@@ -114,6 +114,9 @@ pub(crate) struct Run {
     pub(crate) worked: u64,
     /// What the run is working on, as in `생성 중: Map001.wz`.
     pub(crate) activity: String,
+    /// How far the file that line names has got; see [`Progress::file`]. Only while the run
+    /// is at work.
+    pub(crate) file: Option<Figures>,
     pub(crate) failure: Option<Failure>,
     /// What the step is called while it is at work.
     #[serde(skip)]
@@ -121,6 +124,14 @@ pub(crate) struct Run {
     /// The run was turned down by a check, as opposed to having failed at its work.
     #[serde(skip)]
     pub(crate) refused: bool,
+    /// The run went the usual way and was turned down for room on the drive, and for nothing
+    /// else. The immediate way may have that room; see [`crate::shown`].
+    #[serde(skip)]
+    pub(crate) short_of_room: bool,
+    /// The immediate way was offered for the run as it ended, and the offer has held at every
+    /// look and every answer since; see [`Flow::decide_offer`].
+    #[serde(skip)]
+    pub(crate) offered: bool,
     /// Of a finished run: how long the patch took, in seconds, and how many files it changed.
     #[serde(skip)]
     pub(crate) took: u64,
@@ -159,6 +170,25 @@ pub(crate) struct Progress {
     /// What is being worked on, the way the game's own patcher shows it: `생성 중: Map001.wz`.
     /// Empty for a step that has named no file yet.
     pub(crate) activity: String,
+    /// How far the file `activity` names has got, as the engine counts that file's own bytes:
+    /// the patch file while it is downloaded or checked, and each new file as it is built.
+    /// `None` where no file is counted so: while the game's files are checked, many at once,
+    /// and while new files are put in place, which takes them whole.
+    pub(crate) file: Option<Figures>,
+}
+
+/// Bytes of one file done, and its whole length. A file of no length is whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Figures {
+    pub(crate) done: u64,
+    pub(crate) total: u64,
+}
+
+impl Figures {
+    /// The same file, finished.
+    pub(crate) fn finished(self) -> Figures {
+        Figures { done: self.total, total: self.total }
+    }
 }
 
 /// How a run ended.
@@ -173,10 +203,12 @@ pub(crate) enum RunEnd {
     /// Paused, by the user or by the window being closed. What was done is kept.
     Stopped,
     /// Turned down by a check: something is in the way, or the patch file is not one the
-    /// folder can take. Nothing the run did went wrong.
+    /// folder can take. Nothing the run did went wrong. `short_of_room` says that the run
+    /// went the usual way and was turned down for room on the drive alone.
     Refused {
         message: String,
         details: Vec<String>,
+        short_of_room: bool,
     },
     Failed {
         message: String,
@@ -199,7 +231,8 @@ pub(crate) enum RefusalKind {
     Blocked,
     /// A run is at work already.
     Busy,
-    /// There is no install folder, or no patch for it.
+    /// There is no install folder, or no patch for it; or the way of patching the user took
+    /// for the run could not be written down, and nothing was begun.
     Nothing,
     /// The address the user gave is not one a patch is fetched from, or no patch is there.
     Address,
@@ -214,7 +247,7 @@ impl Refusal {
     }
 
     pub(crate) fn busy() -> Refusal {
-        Refusal::new(RefusalKind::Busy, "이미 패치가 진행 중입니다.")
+        Refusal::new(RefusalKind::Busy, RUN_AT_WORK)
     }
 
     /// There is no install folder to begin a run in.
@@ -457,7 +490,8 @@ impl Flow {
     /// before is put aside, and a check is due. So it is for a folder that has only now
     /// become one to ask about. For a folder there is nothing to ask about, the answer is
     /// that there is nothing, without a check. A run that was on the screen was of the
-    /// folder before, and goes with it.
+    /// folder before, and goes with it. The offer of the immediate way for a run on the
+    /// screen lapses where the look no longer holds it; see [`Flow::keep_offer`].
     pub(crate) fn take_look(&mut self, status: Status, now: Instant) -> bool {
         let before = self.status.as_ref();
         let another = before.is_some_and(|before| before.install_dir != status.install_dir);
@@ -480,6 +514,7 @@ impl Flow {
         self.status = Some(status);
         self.looked_at = Some(now);
         self.look_now = false;
+        self.keep_offer();
         another
     }
 
@@ -530,6 +565,7 @@ impl Flow {
         self.answer = Some(answer);
         // What the folder is at and what can be continued in it depend on what was found.
         self.look_now = true;
+        self.keep_offer();
         true
     }
 
@@ -554,6 +590,7 @@ impl Flow {
             self.answer = None;
         }
         self.next_check = now;
+        self.keep_offer();
     }
 
     /// Something the look goes by has changed that is not in the folder: the way of
@@ -573,6 +610,7 @@ impl Flow {
         self.left = None;
         self.next_check = now;
         self.look_now = true;
+        self.keep_offer();
     }
 
     /// A run of `pick` begins: it takes the screen, and waits for its turn at the folder.
@@ -595,9 +633,12 @@ impl Flow {
             total: 0,
             worked: 0,
             activity: pick.activity.clone(),
+            file: None,
             failure: None,
             status: "",
             refused: false,
+            short_of_room: false,
+            offered: false,
             took: 0,
             files: 0,
         });
@@ -621,6 +662,7 @@ impl Flow {
         (run.step, run.status) = (progress.step, progress.status);
         (run.done, run.total, run.worked) = (progress.done, progress.total, progress.worked);
         run.activity.clone_from(&progress.activity);
+        run.file = progress.file;
         self.heard_at = Some(now);
         Some(progress)
     }
@@ -655,6 +697,8 @@ impl Flow {
             return;
         };
         (run.leaving, run.asking, run.asked_at) = (false, false, None);
+        // No file is being worked on once the run has ended, whether or not it was finished.
+        run.file = None;
         if let RunEnd::Done { seconds, files } = end {
             (run.percent, run.took, run.files, run.failure) = (100.0, seconds, files, None);
             (self.phase, self.run, self.source) = (Phase::Done, Some(run), None);
@@ -666,10 +710,11 @@ impl Flow {
         }
         let stopped = end == RunEnd::Stopped;
         run.refused = matches!(end, RunEnd::Refused { .. });
+        run.short_of_room = matches!(end, RunEnd::Refused { short_of_room: true, .. });
         run.failure = match end {
             // Nothing was tried and nothing failed. What is in the way is the headline
             // itself, as it is when the ready screen says what is in the way.
-            RunEnd::Refused { message, details } => {
+            RunEnd::Refused { message, details, .. } => {
                 let mut lines = message.lines();
                 let title = lines.next().unwrap_or_default().to_owned();
                 let rest = lines.collect::<Vec<_>>().join("\n");
@@ -698,6 +743,31 @@ impl Flow {
         } else {
             self.phase = if stopped { Phase::Paused } else { Phase::Failed };
             self.run = Some(run);
+        }
+    }
+
+    /// Decides whether the immediate way is offered for the run on the screen, which has just
+    /// ended: by the look that was made once it had ended, which is taken in before this, and
+    /// by the patch a check found; see [`immediate_room`]. Whoever takes in the end of a run
+    /// decides this once, as the page is told of that end.
+    ///
+    /// From then on the offer can lapse, and it does not come back for that run (see
+    /// [`Flow::keep_offer`]): what the screen of a run offers changes only by going, and a
+    /// button that is on the screen never turns into another that does more. A user who makes
+    /// room tries again, and a run that is turned down for room again is offered the way anew.
+    pub(crate) fn decide_offer(&mut self) {
+        let found = found(self.status.as_ref(), self.answer.as_ref());
+        if let Some(run) = self.run.as_mut() {
+            run.offered = self.phase == Phase::Failed && immediate_room(run, self.status.as_ref(), found).is_some();
+        }
+    }
+
+    /// The offer of the immediate way for the run on the screen lapses, for good, once what
+    /// was looked at or asked since no longer holds it; see [`Flow::decide_offer`].
+    fn keep_offer(&mut self) {
+        let found = found(self.status.as_ref(), self.answer.as_ref());
+        if let Some(run) = self.run.as_mut() {
+            run.offered &= self.phase == Phase::Failed && immediate_room(run, self.status.as_ref(), found).is_some();
         }
     }
 
@@ -756,6 +826,30 @@ pub(crate) struct Remembered {
     pub(crate) hands_off: Vec<String>,
 }
 
+/// The patch a check found (`answer`) for the install that the last look (`status`) found. What
+/// was found for a folder that is gone does not count.
+fn found<'a>(status: Option<&Status>, answer: Option<&'a Availability>) -> Option<&'a Target> {
+    answer.filter(|_| status.is_some_and(Status::game_folder))?.target.as_ref()
+}
+
+/// What the immediate way asks the drive to have free, and what the drive has free, where the
+/// last look (`status`) and the patch a check found (`found`) hold the offer of that way for
+/// `run`, a run that has ended: it went the usual way and was turned down for room alone; the
+/// look finds that the immediate way has the room the usual way is short of, on a drive that
+/// takes it; nothing else is in the way, and the folder is not being put back.
+///
+/// The look measures the patch a check found, and a press begins the patch the check finds.
+/// So the run is to be of that very patch: not of one at an address the user gave, and not of
+/// another than a check finds now.
+pub(crate) fn immediate_room(run: &Run, status: Option<&Status>, found: Option<&Target>) -> Option<(u64, u64)> {
+    let of_found =
+        found.is_some_and(|found| run.source.is_none() && run.label.as_deref() == Some(found.label.as_str()));
+    let status = status.filter(|_| run.short_of_room && of_found)?;
+    let room_alone =
+        !status.putting_back && status.checks.iter().all(|check| check.ok || check.kind == CheckKind::Space);
+    status.immediate_fits.filter(|_| room_alone)
+}
+
 /// Everything the screen and what the app does by itself follow from, for one site at one
 /// moment.
 pub(crate) struct Facts<'a> {
@@ -796,7 +890,7 @@ impl<'a> Facts<'a> {
 
     /// The patch for this install. What was found for a folder that is gone does not count.
     pub(crate) fn target(&self) -> Option<&'a Target> {
-        self.answer.filter(|_| self.game_folder())?.target.as_ref()
+        found(self.status, self.answer)
     }
 
     /// Something is in the way of a patch: one of the checks has not passed, or the folder

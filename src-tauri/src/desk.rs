@@ -23,7 +23,7 @@ use crate::patching::{Wanted, begin};
 use crate::ready::{heal_begins, look, put_back, read_begins, read_patch};
 use crate::settings::Settings;
 use crate::shown::{Button, Row, shown};
-use crate::state::{Patcher, Site, Status};
+use crate::state::{LastPatch, Patcher, Site, Status};
 use crate::update::Update;
 
 /// How long the desk rests between two rounds when nothing wakes it.
@@ -41,6 +41,8 @@ pub(crate) struct SiteView {
     /// What the game is called.
     title: &'static str,
     current: Option<String>,
+    /// The last patch this app applied to the folder, on the line of the installed version.
+    last_patch: Option<LastPatch>,
     latest: Option<String>,
     /// The address the user is given to begin from when they state where the patch is.
     patch_address: String,
@@ -61,6 +63,9 @@ pub(crate) struct SiteView {
     busy: bool,
     summary: Option<String>,
     button: Button,
+    /// The immediate way, where it is offered for the run on the screen: the line the dialog
+    /// of the run adds; see [`crate::shown`].
+    immediate_offer: Option<String>,
     /// The client whose run keeps this one from starting: a run is at work, and it is that
     /// client's.
     locked: Option<&'static str>,
@@ -81,6 +86,7 @@ impl SiteView {
             if let Some(run) = &mut steady.run {
                 (run.done, run.total, run.worked) = (0, 0, 0);
                 run.activity.clear();
+                run.file = None;
             }
         }
         serde_json::to_string(&steady).unwrap_or_default()
@@ -173,6 +179,7 @@ fn site_view(site: &Site, flow: &Flow, outside: &Outside) -> SiteView {
         rev: flow.rev,
         title: site.client.title,
         current: shown.current,
+        last_patch: shown.last_patch,
         latest: shown.latest,
         patch_address: shown.address,
         checked_at: flow.checked_at,
@@ -191,6 +198,7 @@ fn site_view(site: &Site, flow: &Flow, outside: &Outside) -> SiteView {
         busy: shown.busy,
         summary: shown.summary,
         button: shown.button,
+        immediate_offer: shown.immediate_offer,
         locked: outside.locked,
         diagnosis: outside.diagnosis.clone(),
     }
@@ -230,16 +238,27 @@ pub(crate) fn dismiss_run(app: AppHandle, patcher: State<Patcher>, server: Strin
 pub(crate) fn look_now(app: &AppHandle, patcher: &Patcher, site: &Site) -> Status {
     let _one_at_a_time = site.looking.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let status = look(site, patcher.running_for(site), patcher.settings.lock().unwrap().immediate);
-    update(app, patcher, site, |flow| {
-        if flow.take_look(status.clone(), Instant::now()) {
-            // What was found for the folder before is of no use here, and a check that is
-            // still about it gives up. Said before the desk is woken: the check it then
-            // begins for this folder is not the one that is told to stop.
-            site.forget_found();
-            site.check_stop.store(true, Ordering::SeqCst);
-        }
-    });
+    update(app, patcher, site, |flow| take_look(site, flow, status.clone(), Instant::now()));
     status
+}
+
+/// Looks at the install folder of `site` once its run has ended, and before the run gives up
+/// its turn: as the desk looks at it once the run has. Whoever calls this takes what is
+/// found in with [`take_look`].
+pub(crate) fn look_after_run(patcher: &Patcher, site: &Site) -> Status {
+    let _one_at_a_time = site.looking.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    look(site, false, patcher.settings.lock().unwrap().immediate)
+}
+
+/// Takes in what a look at the install folder of `site` found, at `now`.
+pub(crate) fn take_look(site: &Site, flow: &mut Flow, status: Status, now: Instant) {
+    if flow.take_look(status, now) {
+        // What was found for the folder before is of no use here, and a check that is
+        // still about it gives up. Said before the desk is woken: the check it then
+        // begins for this folder is not the one that is told to stop.
+        site.forget_found();
+        site.check_stop.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Changes what `site` knows, tells the page if its screen says something else for it, and
@@ -505,10 +524,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::flow::{Refusal, RunEnd, pick};
+    use crate::flow::{Figures, Refusal, RunEnd, pick};
     use crate::harness::StandIns;
     use crate::made::{
-        Registered, errored, game_at, game_open, no_game_at, no_install, patch_to, resumable, up_to_date,
+        Registered, errored, game_at, game_open, no_game_at, no_install, patch_to, resumable, room_for_immediate_only,
+        up_to_date,
     };
     use crate::offer::{CheckEnd, Checked};
     use crate::state::{Availability, Step};
@@ -553,7 +573,16 @@ mod tests {
     }
 
     fn said(percent: f64, step: Step, status: &'static str, done: u64, activity: &str) -> Progress {
-        Progress { percent, step: Some(step), status, done, total: 8, worked: done, activity: activity.to_owned() }
+        Progress {
+            percent,
+            step: Some(step),
+            status,
+            done,
+            total: 8,
+            worked: done,
+            activity: activity.to_owned(),
+            file: None,
+        }
     }
 
     fn names(value: &Value) -> BTreeSet<&str> {
@@ -572,6 +601,7 @@ mod tests {
             "rev",
             "title",
             "current",
+            "lastPatch",
             "latest",
             "patchAddress",
             "checkedAt",
@@ -588,6 +618,7 @@ mod tests {
             "busy",
             "summary",
             "button",
+            "immediateOffer",
             "locked",
             "diagnosis",
         ];
@@ -597,7 +628,7 @@ mod tests {
         assert_eq!(view["phase"], json!("ready"));
         assert_eq!((&view["current"], &view["latest"]), (&json!("1.2.421"), &json!("1.2.422")));
         assert_eq!(view["checkedAt"], json!(1_795_000_000_000u64));
-        for nothing in ["run", "summary", "locked", "lamp"] {
+        for nothing in ["run", "summary", "immediateOffer", "locked", "lamp", "lastPatch"] {
             assert_eq!(view[nothing], Value::Null, "{nothing}");
         }
         assert_eq!((&view["status"], &view["percent"]), (&json!("새 클라이언트 패치 있음"), &json!(0.0)));
@@ -605,11 +636,17 @@ mod tests {
         assert_eq!((&view["customDir"], &view["halfPatched"]), (&json!(false), &json!(false)));
         let folder =
             json!({ "kind": "folder", "label": "설치 경로", "ok": true, "detail": r"C:\Games\Maple", "message": "" });
-        let patch = json!({ "kind": "patchFile", "label": "패치 파일", "ok": true, "detail": "00421to00422.patch · 1,229 MB", "message": "" });
+        let patch = json!({ "kind": "patchFile", "label": "패치 파일", "ok": true, "detail": "00421to00422.patch · 1,229MB", "message": "" });
         assert_eq!(view["patchAddress"], json!("https://maplestory.dn.nexoncdn.co.kr/Patch/00422/00421to00422.patch"));
         let rows = view["rows"].as_array().expect("the lines of the ready screen");
         assert_eq!((rows.first(), rows.last()), (Some(&folder), Some(&patch)));
         assert_eq!(view["button"], json!({ "kind": "download", "enabled": true, "primary": true }));
+
+        // This app patched the folder before: when, in milliseconds, and to which version.
+        let last_patch = LastPatch { version: Some("1.2.420".to_owned()), at: 1_795_000_000_000 };
+        flow.status.as_mut().expect("a look").last_patch = Some(last_patch);
+        let view = serde_json::to_value(site_view(&site, &flow, &seen(now))).unwrap();
+        assert_eq!(view["lastPatch"], json!({ "version": "1.2.420", "at": 1_795_000_000_000u64 }));
 
         // With a run on the screen that failed: the run, and what its dialog says once.
         begin_run(&mut flow, now);
@@ -625,7 +662,8 @@ mod tests {
         });
         // Of the run it is told what it draws by, and nothing the backend keeps for itself:
         // not the address or the version of its patch, nor that the app goes once it stops.
-        // How far it has come is the figure of the screen.
+        // How far it has come is the figure of the screen. A run that has ended is working on
+        // no file.
         let run = json!({
             "asking": false,
             "step": "verifyInstall",
@@ -633,11 +671,25 @@ mod tests {
             "total": 8,
             "worked": 1,
             "activity": "검사 중: Map001.wz",
+            "file": null,
             "failure": failure,
         });
         assert_eq!((&view["phase"], &view["run"]), (&json!("failed"), &run));
         assert_eq!(view["percent"], json!(40.0));
         assert_eq!(view["button"], json!({ "kind": "retry", "enabled": true, "primary": true }));
+
+        // Tried again the usual way and turned down for room alone, where the look made once
+        // it had ended finds that the immediate way has that room: the line the dialog adds,
+        // and the button that takes that way.
+        begin_run(&mut flow, now);
+        flow.hear(said(40.0, Step::VerifyPatch, "패치 파일 검사 중", 1, ""), now);
+        let message = "디스크 공간이 부족합니다.\nC: 드라이브의 여유 공간을 34.6GB 이상 확보해 주세요(현재 15.8GB).";
+        flow.end(RunEnd::Refused { message: message.to_owned(), details: Vec::new(), short_of_room: true }, now);
+        flow.take_look(room_for_immediate_only(game_at(r"C:\Games\Maple")), now);
+        flow.decide_offer();
+        let view = serde_json::to_value(site_view(&site, &flow, &seen(now))).unwrap();
+        assert_eq!(view["immediateOffer"], json!("즉시 패치 필요 공간: 4.2GB"));
+        assert_eq!(view["button"], json!({ "kind": "immediate", "enabled": true, "primary": true }));
     }
 
     #[test]
@@ -649,8 +701,12 @@ mod tests {
         let told = |flow: &Flow, outside: &Outside| site_view(&site, flow, outside).steady();
         flow.hear(said(10.0, Step::Download, "패치 파일 다운로드 중", 2, "다운로드 중: 00421to00422.patch"), now);
         let downloading = told(&flow, &seen(now));
-        // The figures and the file it is on reach the page as the run says them.
-        flow.hear(said(20.0, Step::Download, "패치 파일 다운로드 중", 5, "다운로드 중: 00421to00422.patch"), now);
+        // The figures and the file it is on reach the page as the run says them, and so does
+        // how far that file has got.
+        let fetched = Figures { done: 5, total: 8 };
+        let more = said(20.0, Step::Download, "패치 파일 다운로드 중", 5, "다운로드 중: 00421to00422.patch");
+        flow.hear(Progress { file: Some(fetched), ..more }, now);
+        assert_eq!(flow.run.as_ref().map(|run| run.file), Some(Some(fetched)));
         assert_eq!(told(&flow, &seen(now)), downloading);
         // A download that has gone quiet is another word in the footer.
         assert_ne!(told(&flow, &seen(now + Duration::from_secs(5))), downloading);
@@ -672,7 +728,10 @@ mod tests {
 
     #[test]
     fn a_run_says_where_it_is_and_the_app_what_is_not_of_one_client_under_the_pages_names() {
-        let progress = said(12.5, Step::Download, "패치 파일 다운로드 중", 1, "다운로드 중: 00421to00422.patch");
+        let progress = Progress {
+            file: Some(Figures { done: 1, total: 8 }),
+            ..said(12.5, Step::Download, "패치 파일 다운로드 중", 1, "다운로드 중: 00421to00422.patch")
+        };
         let word = serde_json::to_value(ProgressWord { server: "live", progress }).unwrap();
         // What the step is called is the footer's word, which comes with the screen.
         let expected = json!({
@@ -683,8 +742,13 @@ mod tests {
             "total": 8,
             "worked": 1,
             "activity": "다운로드 중: 00421to00422.patch",
+            "file": { "done": 1, "total": 8 },
         });
         assert_eq!(word, expected);
+        // A step that counts no file's own bytes says so.
+        let checking = said(40.0, Step::VerifyInstall, "게임 파일 검사 중", 1, "검사 중: Map001.wz");
+        let word = serde_json::to_value(ProgressWord { server: "live", progress: checking }).unwrap();
+        assert_eq!(word["file"], Value::Null);
 
         let patcher = Patcher::new(PathBuf::from("data"));
         let view = serde_json::to_value(AppView { sites: Vec::new(), app: app_word(&patcher) }).unwrap();
@@ -696,7 +760,7 @@ mod tests {
 
     #[test]
     fn a_start_that_is_turned_down_says_which_way_under_the_pages_names() {
-        let busy = json!({ "kind": "busy", "messages": ["이미 패치가 진행 중입니다."] });
+        let busy = json!({ "kind": "busy", "messages": ["패치가 진행 중입니다."] });
         assert_eq!(serde_json::to_value(Refusal::busy()).unwrap(), busy);
         let kinds = [
             (RefusalKind::Blocked, "blocked"),

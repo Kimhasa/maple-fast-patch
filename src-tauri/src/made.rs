@@ -3,8 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+use mfp_engine::stage;
+
 use crate::flow::Run;
-use crate::state::{Availability, Check, CheckKind, Registry, Status, Target};
+use crate::harness::StandIns;
+use crate::scratch::Scratch;
+use crate::state::{Availability, Check, CheckKind, Found, Registry, Site, Status, Target};
 
 /// What the registry of a made-up PC says of a client's install. A test hands it to the
 /// site it makes (see [`Site::of`](crate::state::Site::of)), which then asks it in Windows'
@@ -37,6 +41,31 @@ impl Registry for Registered {
     }
 }
 
+/// The live game's site on a made-up PC whose game folder is in `scratch`, registered at
+/// 1.2.900, where a check has found the patch to 1.2.422 for the folder as it is, with a file
+/// 1000 bytes long. Hands back the site, the folder, that patch, and where a run keeps its
+/// file while it is at it: nothing is there yet.
+pub(crate) fn patch_found_in(scratch: &Scratch) -> (Site, PathBuf, Target, PathBuf) {
+    let install = scratch.0.join("game");
+    std::fs::create_dir_all(install.join("Data")).unwrap();
+    std::fs::write(install.join(mfp_kms::LIVE.game_program), b"the game").unwrap();
+    let site = Site::of(&mfp_kms::LIVE, scratch.0.join("data"), StandIns::default(), Registered::at(&install, 900));
+    let target = Target { size: 1000, ..target("Ver 1.2.422") };
+    *site.found.lock().unwrap() = Some(Found {
+        install: install.clone(),
+        mark: None,
+        version: 421,
+        main: true,
+        newest_minor: 1,
+        newest: None,
+        target: Some(target.clone()),
+        latest: "Ver 1.2.422".to_owned(),
+        error: None,
+    });
+    let dest = stage::Dirs::new(&install).download().join(&target.file_name);
+    (site, install, target, dest)
+}
+
 /// Addresses the user gives for a patch, each another than that of the patch a check finds
 /// (see [`target`]): the tests of the rules for a run by address tell them apart by these.
 pub(crate) const GIVEN: &str = "https://maplestory.dn.nexoncdn.co.kr/Patch/00422/00420to00422.patch";
@@ -50,6 +79,8 @@ pub(crate) fn folder(dir: Option<&str>, checks: Vec<Check>) -> Status {
     Status {
         install_dir: dir.map(str::to_owned),
         version: None,
+        known_at: None,
+        last_patch: None,
         next_address: None,
         checks,
         custom_dir: false,
@@ -63,6 +94,7 @@ pub(crate) fn folder(dir: Option<&str>, checks: Vec<Check>) -> Status {
         unread_patch: None,
         by_press_only: false,
         room: None,
+        immediate_fits: None,
     }
 }
 
@@ -73,7 +105,7 @@ pub(crate) fn game_at(dir: &str) -> Status {
         Check::passed(CheckKind::Folder, dir),
         Check::passed(CheckKind::Running, "").quiet(),
         Check::passed(CheckKind::Writable, "").quiet(),
-        Check::passed(CheckKind::Space, "160.0 GB"),
+        Check::passed(CheckKind::Space, "160.0GB"),
     ];
     Status { version: Some("1.2.421".to_owned()), ..folder(Some(dir), checks) }
 }
@@ -94,8 +126,24 @@ pub(crate) fn game_open(status: Status) -> Status {
 
 /// The same folder on a drive without the room for the patch file.
 pub(crate) fn short_of_room(status: Status) -> Status {
-    let message = "디스크 공간이 부족합니다.\nC: 여유 공간을 3.1 GB 이상 확보해 주세요. (현재 1.2 GB)";
-    with_check(status, Check::failed(CheckKind::Space, "C: 필요 3.1 GB · 여유 1.2 GB", message))
+    let message = "디스크 공간이 부족합니다.\nC: 드라이브의 여유 공간을 3.1GB 이상 확보해 주세요(현재 1.2GB).";
+    with_check(status, Check::failed(CheckKind::Space, "C: 필요 3.1GB · 여유 1.2GB", message))
+}
+
+/// What the immediate way asks the drive to have free for the main patch of the rehearsal,
+/// 1.2.420 to 1.2.421, and what the usual way asks for it.
+const IMMEDIATE_NEEDS: u64 = 4_503_574_237;
+const USUAL_NEEDS: u64 = 37_046_832_669;
+/// What the drive of [`room_for_immediate_only`] has free: 15.8 GB, as the screen says it.
+const FREE: u64 = 17_000_000_000;
+
+/// The same folder with the patch file on this PC and read, on an NTFS drive with 15.8 GB
+/// free: short of the room the usual way asks for, with the room the immediate way asks for.
+pub(crate) fn room_for_immediate_only(status: Status) -> Status {
+    let message = "디스크 공간이 부족합니다.\nC: 드라이브의 여유 공간을 34.6GB 이상 확보해 주세요(현재 15.8GB).";
+    let short = Check::failed(CheckKind::Space, "C: 필요 34.6GB · 여유 15.8GB", message);
+    let room = Some((USUAL_NEEDS, IMMEDIATE_NEEDS));
+    Status { room, immediate_fits: Some((IMMEDIATE_NEEDS, FREE)), ..with_check(status, short) }
 }
 
 /// What a look finds of a folder at `dir` that the game is not in.
@@ -118,7 +166,7 @@ pub(crate) fn resumable(status: Status, address: Option<&str>, percent: Option<f
         resumable: true,
         resume_address: address.map(str::to_owned),
         resume_percent: percent,
-        leftover: Some("12.3 GB".to_owned()),
+        leftover: Some("12.3GB".to_owned()),
         ..status
     }
 }
@@ -133,7 +181,7 @@ pub(crate) fn half_patched(status: Status, address: Option<&str>, percent: Optio
 pub(crate) fn journal_unreadable(status: Status) -> Status {
     let message = "이전 패치 작업 기록이 손상되었습니다.\n공식 런처로 게임을 복구해 주세요.";
     let status = with_check(status, Check::failed(CheckKind::Recovery, "작업 기록 손상", message));
-    Status { unreadable_journal: true, leftover: Some("12.3 GB".to_owned()), version: None, ..status }
+    Status { unreadable_journal: true, leftover: Some("12.3GB".to_owned()), version: None, ..status }
 }
 
 /// The patch from the server that leads to `label`.
@@ -185,9 +233,12 @@ pub(crate) fn run_of(source: Option<&str>, label: Option<&str>) -> Run {
         total: 0,
         worked: 0,
         activity: String::new(),
+        file: None,
         failure: None,
         status: "",
         refused: false,
+        short_of_room: false,
+        offered: false,
         took: 0,
         files: 0,
     }

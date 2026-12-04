@@ -7,9 +7,9 @@ use super::*;
 use crate::flow::{Failure, Run};
 use crate::made::{
     GIVEN, GIVEN_WRONG, errored, game_at, game_open, half_patched, journal_unreadable, minor_patch_to, no_game_at,
-    no_install, patch_to, resumable, run_of, short_of_room, up_to_date,
+    no_install, patch_to, resumable, room_for_immediate_only, run_of, short_of_room, up_to_date,
 };
-use crate::state::{Availability, Check, Status};
+use crate::state::{Availability, Check, LastPatch, Status};
 
 /// Everything a screen is made from, as a test sets it up.
 struct Scene {
@@ -113,7 +113,7 @@ fn word(of: &str, bad: bool, busy: bool) -> (String, bool, bool) {
 #[test]
 fn an_app_that_is_too_old_says_so_where_the_screen_rests_and_as_no_bad_news() {
     // On the ready screen, whatever is offered there: something to know, and no wait.
-    let update = word("최신 버전으로 업데이트해 주세요.", false, false);
+    let update = word("앱 업데이트 필요", false, false);
     for answer in [None, Some(patch_to("1.2.422")), Some(up_to_date("1.2.421"))] {
         assert_eq!(Scene { outdated: true, ..Scene::ready(game(), answer) }.footer(), update);
     }
@@ -145,7 +145,7 @@ fn a_run_that_failed_says_so() {
 
 #[test]
 fn a_run_that_is_stopping_waits_for_the_pause_or_for_the_app_to_go() {
-    assert_eq!(Scene::with_run(Phase::Stopping, |_| ()).footer(), word("일시정지 대기", false, true));
+    assert_eq!(Scene::with_run(Phase::Stopping, |_| ()).footer(), word("일시 정지 대기", false, true));
     assert_eq!(Scene::with_run(Phase::Stopping, |run| run.leaving = true).footer(), word("종료 대기", false, true));
 }
 
@@ -160,7 +160,7 @@ fn a_download_that_brings_nothing_waits_for_the_server() {
     assert_eq!(building.footer(), word("새 게임 파일 생성 중", false, false));
     // Nor does a run that is stopping say it.
     let stopping = Scene { quiet: true, ..Scene::with_run(Phase::Stopping, downloading) };
-    assert_eq!(stopping.footer(), word("일시정지 대기", false, true));
+    assert_eq!(stopping.footer(), word("일시 정지 대기", false, true));
 }
 
 #[test]
@@ -328,6 +328,43 @@ fn the_installed_version_is_the_one_the_look_found_and_after_a_run_the_one_it_pa
     assert_eq!(Scene::ready(half_patched(game(), None, None), None).shown().current, None);
 }
 
+/// The look found a record of the last patch this app applied to the folder: to `version`,
+/// at the tests' own moment.
+fn patched_to(version: Option<&str>) -> Status {
+    let last_patch = LastPatch { version: version.map(str::to_owned), at: 1_795_000_000_000 };
+    Status { last_patch: Some(last_patch), ..game() }
+}
+
+/// The last patch says the version it led to only where the line says another: the
+/// installed version is that one far more often than not, and is not said twice.
+#[test]
+fn the_last_patch_names_the_version_it_led_to_only_where_the_line_shows_another() {
+    let last = |scene: Scene| scene.shown().last_patch;
+    let at = 1_795_000_000_000;
+    assert_eq!(last(Scene::ready(game(), Some(up_to_date("1.2.421")))), None);
+    let same = Scene::ready(patched_to(Some("1.2.421")), Some(up_to_date("1.2.421")));
+    assert_eq!(last(same), Some(LastPatch { version: None, at }));
+    // The line shows another version, or none.
+    let other = Scene::ready(patched_to(Some("1.2.420")), Some(up_to_date("1.2.421")));
+    assert_eq!(last(other), Some(LastPatch { version: Some("1.2.420".to_owned()), at }));
+    let unknown = Scene::ready(Status { version: None, ..patched_to(Some("1.2.420")) }, None);
+    assert_eq!(last(unknown), Some(LastPatch { version: Some("1.2.420".to_owned()), at }));
+    // Where it led is not known: nothing, as the time alone would say it led to the version
+    // on the line.
+    assert_eq!(last(Scene::ready(patched_to(None), None)), None);
+    assert_eq!(last(Scene::ready(patched_to(None), Some(up_to_date("1.2.421")))), None);
+
+    // It stays while a run is at work, paused or failed, and goes by the version the line
+    // shows meanwhile.
+    for phase in [Phase::Running, Phase::Paused, Phase::Failed] {
+        let scene = Scene { status: Some(patched_to(Some("1.2.420"))), ..Scene::with_run(phase, |_| ()) };
+        assert_eq!(last(scene), Some(LastPatch { version: Some("1.2.420".to_owned()), at }), "{phase:?}");
+    }
+    // A run that has just finished says how it went under it, as it always has.
+    let done = Scene { status: Some(patched_to(Some("1.2.422"))), ..Scene::done(Some(up_to_date("1.2.422"))) };
+    assert_eq!(last(done), None);
+}
+
 // The lines of the ready screen.
 
 fn kinds(shown: &Shown) -> Vec<RowKind> {
@@ -344,12 +381,12 @@ fn the_ready_screen_lists_the_checks_that_show_then_the_patch_file() {
         ("설치 경로", Some(true), r"C:\Nexon\Maple")
     );
     let space = &shown.rows[1];
-    assert_eq!((space.label.as_str(), space.ok, space.detail.as_str()), ("여유 공간", Some(true), "160.0 GB"));
+    assert_eq!((space.label.as_str(), space.ok, space.detail.as_str()), ("여유 공간", Some(true), "160.0GB"));
     // The patch file with its size, in whole megabytes.
     let file = &shown.rows[2];
     assert_eq!(
         (file.label.as_str(), file.ok, file.detail.as_str()),
-        ("패치 파일", Some(true), "00421to00422.patch · 1,229 MB")
+        ("패치 파일", Some(true), "00421to00422.patch · 1,229MB")
     );
 }
 
@@ -370,7 +407,7 @@ fn what_a_run_left_is_listed_after_the_checks_and_before_the_patch_file() {
     let shown = Scene::ready(resumable(game(), None, Some(41.0)), Some(patch_to("1.2.422"))).shown();
     assert_eq!(kinds(&shown), [RowKind::Folder, RowKind::Space, RowKind::Leftover, RowKind::PatchFile]);
     let left = &shown.rows[2];
-    assert_eq!((left.label.as_str(), left.ok, left.detail.as_str()), ("이전 패치 작업", None, "12.3 GB"));
+    assert_eq!((left.label.as_str(), left.ok, left.detail.as_str()), ("이전 패치 작업", None, "12.3GB"));
 }
 
 #[test]
@@ -388,7 +425,7 @@ fn the_patch_file_line_is_empty_without_a_patch_and_missing_without_a_game_folde
 
 #[test]
 fn a_cut_off_apply_that_could_not_be_undone_is_a_line_of_its_own() {
-    let cut_off = Check::failed(CheckKind::Recovery, "실패", "이전 패치를 복구하지 못했습니다.");
+    let cut_off = Check::failed(CheckKind::Recovery, "복구 실패", "이전 패치를 복구하지 못했습니다.");
     let mut status = game();
     status.checks.push(cut_off);
     let shown = Scene::ready(status, Some(errored("이전 패치 복구 대기"))).shown();
@@ -580,6 +617,101 @@ fn a_run_that_stopped_offers_to_go_on_and_one_that_failed_to_try_again() {
     }
 }
 
+/// The run on the screen went the usual way and was turned down for room alone, and the
+/// immediate way was offered for it as it ended.
+fn short_of_room_alone(run: &mut Run) {
+    (run.refused, run.short_of_room, run.offered) = (true, true, true);
+}
+
+/// A run that went the usual way and was turned down for room alone, where the last look
+/// finds that the immediate way has that room on a drive that takes it, and nothing else in
+/// the way: the dialog of the run adds what that way asks for, and the button takes that way
+/// where 다시 시도 stood, which would only be turned down for the room again.
+#[test]
+fn a_run_turned_down_for_room_alone_offers_the_immediate_way_where_it_has_the_room() {
+    let offered =
+        Scene { status: Some(room_for_immediate_only(game())), ..Scene::with_run(Phase::Failed, short_of_room_alone) };
+    assert_eq!(offered.shown().immediate_offer.as_deref(), Some("즉시 패치 필요 공간: 4.2GB"));
+    assert_eq!(offered.button(), (ButtonKind::Immediate, true, true));
+    // The footer says what it says of any run that was turned down.
+    assert_eq!(offered.footer(), word("패치 불가", true, false));
+    // While the game's files are being checked no run is begun, this way or the other.
+    let checking = Scene { checking_files: true, ..offered };
+    assert_eq!(checking.button(), (ButtonKind::Immediate, false, false));
+}
+
+/// A run that was turned down for room alone where the look made once it had ended did not
+/// find the room for the immediate way, or one whose offer lapsed since: a look that finds
+/// that room now does not turn 다시 시도 into the button that chooses the other way, nor add
+/// to the dialog that is open.
+#[test]
+fn the_immediate_way_is_not_offered_on_a_screen_that_offers_to_try_again() {
+    let not_offered = |run: &mut Run| {
+        short_of_room_alone(run);
+        run.offered = false;
+    };
+    let scene = Scene { status: Some(room_for_immediate_only(game())), ..Scene::with_run(Phase::Failed, not_offered) };
+    assert_eq!(scene.shown().immediate_offer, None);
+    assert_eq!(scene.button(), (ButtonKind::Retry, true, true));
+}
+
+/// In every other case the screen of the run is what it was, and it offers 다시 시도.
+#[test]
+fn the_immediate_way_is_offered_for_no_other_run_nor_with_anything_else_in_the_way() {
+    let room_for_it = || room_for_immediate_only(game());
+    // The same, with `check` in the place of the check of its kind.
+    let with = |check: Check| {
+        let mut status = room_for_it();
+        status.checks.retain(|known| known.kind != check.kind);
+        status.checks.push(check);
+        status
+    };
+    let failed =
+        |status: Status, change: fn(&mut Run)| Scene { status: Some(status), ..Scene::with_run(Phase::Failed, change) };
+    let not_writable =
+        Check::failed(CheckKind::Writable, "권한 없음", "메이플스토리 설치 경로에 쓸 수 없습니다.").quiet();
+    let not_put_back = Check::failed(CheckKind::Recovery, "복구 실패", "이전 패치를 복구하지 못했습니다.");
+    let not_offered = [
+        // The look finds no such room: what a run needs is not known yet, the immediate way
+        // is short of room as well, or the drive does not take it.
+        ("no room for it", failed(short_of_room(game()), short_of_room_alone)),
+        ("something else in the way", failed(game_open(room_for_it()), short_of_room_alone)),
+        ("cannot write there", failed(with(not_writable), short_of_room_alone)),
+        ("could not be put back", failed(with(not_put_back), short_of_room_alone)),
+        ("put back first", failed(Status { putting_back: true, ..room_for_it() }, short_of_room_alone)),
+        // Whatever the run has on record of an offer, it was not turned down for room alone.
+        ("turned down for something else", failed(room_for_it(), |run| (run.refused, run.offered) = (true, true))),
+        ("failed at its work", failed(room_for_it(), |run| run.offered = true)),
+        // The look measures the patch a check found, which is another than the run's: a patch
+        // at an address the user gave, or one a check has found since.
+        (
+            "a patch given by address",
+            failed(room_for_it(), |run| {
+                short_of_room_alone(run);
+                (run.source, run.label) = (Some(GIVEN.to_owned()), None);
+            }),
+        ),
+        (
+            "another patch found since",
+            Scene { answer: Some(patch_to("1.2.423")), ..failed(room_for_it(), short_of_room_alone) },
+        ),
+        // The check that followed could not ask the server: a press would find no patch.
+        (
+            "no patch known now",
+            Scene { answer: Some(errored("서버 요청 실패")), ..failed(room_for_it(), short_of_room_alone) },
+        ),
+    ];
+    for (why, scene) in not_offered {
+        assert_eq!(scene.shown().immediate_offer, None, "{why}");
+        assert_eq!(scene.button(), (ButtonKind::Retry, true, true), "{why}");
+    }
+    // A run that was paused, and the ready screen: neither is a run that was turned down.
+    let paused = Scene { status: Some(room_for_it()), ..Scene::with_run(Phase::Paused, short_of_room_alone) };
+    assert_eq!((paused.shown().immediate_offer, paused.button().0), (None, ButtonKind::Resume));
+    let ready = Scene::ready(room_for_it(), Some(patch_to("1.2.422")));
+    assert_eq!((ready.shown().immediate_offer, ready.button().0), (None, ButtonKind::Download));
+}
+
 #[test]
 fn a_run_at_work_offers_the_pause_until_it_is_stopping_or_applying() {
     assert_eq!(Scene::with_run(Phase::Running, |_| ()).button(), (ButtonKind::Pause, true, false));
@@ -592,12 +724,10 @@ fn a_run_at_work_offers_the_pause_until_it_is_stopping_or_applying() {
 
 #[test]
 fn a_failure_that_is_still_to_be_read_changes_nothing_on_the_ready_screen() {
-    let failure = Failure {
-        id: 1,
-        title: "진행 중인 패치와 다른 패치 파일입니다.".to_owned(),
-        message: None,
-        details: Vec::new(),
-    };
+    let failure =
+        Failure {
+            id: 1, title: "이전 패치와 다른 파일입니다.".to_owned(), message: None, details: Vec::new()
+        };
     let mut said = Scene::ready(half_patched(game(), None, Some(41.0)), Some(patch_to("1.2.421")));
     let quiet = said.shown();
     said.run = Some(Run { failure: Some(failure), ..run_of(Some(GIVEN_WRONG), None) });
@@ -647,7 +777,7 @@ fn the_footer_does_not_call_the_install_up_to_date_while_the_page_has_no_newest_
 #[test]
 fn the_patch_file_line_names_the_file_and_the_page_is_given_an_address_to_begin_from() {
     let found = Scene::ready(game(), Some(patch_to("1.2.422"))).shown();
-    assert_eq!(found.rows.last().unwrap().detail, "00421to00422.patch · 1,229 MB");
+    assert_eq!(found.rows.last().unwrap().detail, "00421to00422.patch · 1,229MB");
     assert_eq!(found.address, "https://maplestory.dn.nexoncdn.co.kr/Patch/00422/00421to00422.patch");
 
     // A minor patch has the name Nexon gives it on the server, which is not the one its
@@ -660,7 +790,7 @@ fn the_patch_file_line_names_the_file_and_the_page_is_given_an_address_to_begin_
     let shown = Scene::ready(game(), Some(minor)).shown();
     assert_eq!(
         (shown.rows.last().unwrap().detail.as_str(), shown.address.as_str()),
-        ("03to04.patch · 1,229 MB", of_minor)
+        ("03to04.patch · 1,229MB", of_minor)
     );
 
     // With no patch found, it is where the patch to the next version would be.
@@ -691,7 +821,7 @@ fn a_folder_whose_record_of_an_apply_cannot_be_read_is_shown_as_that_with_nothin
         ("패치 복구", Some(false), "작업 기록 손상")
     );
     assert_eq!(recovery.message, "이전 패치 작업 기록이 손상되었습니다.\n공식 런처로 게임을 복구해 주세요.");
-    assert_eq!((shown.rows[3].label.as_str(), shown.rows[3].detail.as_str()), ("이전 패치 작업", "12.3 GB"));
+    assert_eq!((shown.rows[3].label.as_str(), shown.rows[3].detail.as_str()), ("이전 패치 작업", "12.3GB"));
     assert_eq!((shown.current.as_deref(), shown.percent), (None, Some(0.0)));
     assert_eq!(scene.footer(), word("작업 기록 손상", true, false));
     // The button asks the server again, as after any check that had nothing to offer.

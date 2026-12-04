@@ -1,27 +1,32 @@
 //! A patch run: starting and stopping it, and turning what the engine reports into what
 //! the screen, the taskbar and the records show.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mfp_engine::apply::Leftover;
+use mfp_engine::plan::Plan;
 use mfp_engine::{Error, Event, Options, Outcome, Source, Stage, download, preflight, stage};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Manager, State};
 
 use crate::address::{NotTaken, Taken, file_at, take};
-use crate::desk::{look_now, outside, run_said, tell_app, update};
-use crate::flow::{Flow, Patch, Progress, Refusal, RefusalKind, RunEnd, pick};
+use crate::desk::{look_after_run, look_now, outside, run_said, take_look, tell_app, update};
+use crate::failed::{self, Failed, Traces, cause, files_named, folder_left, keep};
+use crate::flow::{Figures, Flow, Patch, Progress, Refusal, RefusalKind, RunEnd, pick};
+use crate::known::learn;
 use crate::log::{open_log, write_line};
 use crate::measure::{Measure, STEPS, Storage, drive_size, report_text};
 use crate::offer::{Published, adopt_checked, checks_its_folder, given_checks_its_folder, starts_from};
-use crate::ready::{forget_what_was_known, work_left};
+use crate::ready::{Way, forget_what_was_known, read_by_run, work_left};
 use crate::records::{
-    Left, forget_left_run, install_mark, left_run, patch_at, record_minor, record_run_target, record_version, records,
-    write_whole,
+    Left, Patched, forget_left_run, install_mark, left_run, patch_at, record_minor, record_patched, record_run_target,
+    record_version, records, write_whole,
 };
-use crate::state::{Patcher, Site, Target};
+use crate::settings::{PatchAlert, choose_immediate};
+use crate::state::{Patcher, Site, Status, Target};
 use crate::window::notify;
 use crate::wording::{asks_about_address, describe_error, describe_run_error, turned_down};
 
@@ -92,6 +97,30 @@ fn site_named<'a>(patcher: &'a Patcher, server: &str) -> Result<&'a Site, Refusa
 #[tauri::command(async)]
 pub(crate) fn start_patch(app: AppHandle, patcher: State<Patcher>, server: String) -> Result<(), Refusal> {
     begin(&app, &patcher, site_named(&patcher, &server)?, Wanted::Offered)
+}
+
+/// Chooses the immediate way and starts the run of what the screen offers for the client the
+/// page calls `server`: the user took that way where it was offered for a run that went the
+/// usual way and was turned down for room. As choosing 즉시 패치 where the way of patching is
+/// chosen and then pressing the button would: the choice is the app's, for every client, and
+/// is kept whether or not a run is begun. A choice that cannot be written down begins nothing.
+///
+/// The run is begun before the looks and the other desks are told of the choice: a patch of
+/// the other client that waited for the room the usual way asks for does not take the turn
+/// from it. Only a round of that desk in the moment this run's own look is made still could.
+#[tauri::command(async)]
+pub(crate) fn start_immediate(app: AppHandle, patcher: State<Patcher>, server: String) -> Result<(), Refusal> {
+    let site = site_named(&patcher, &server)?;
+    let begun = match choose_immediate(&patcher) {
+        Ok(()) => begin(&app, &patcher, site, Wanted::Offered),
+        Err(said) => Err(Refusal::new(RefusalKind::Nothing, said)),
+    };
+    // What a run asks of the drive goes by the way that is chosen: every folder is looked at
+    // again at once, as when the way is chosen on the page, and the page and the desks are
+    // told what is set now.
+    patcher.sites.iter().for_each(|site| site.flow.lock().unwrap().look_soon());
+    tell_app(&app, &patcher);
+    begun
 }
 
 /// Starts a run of the patch at `address`, which the user gave, for the client the page
@@ -167,7 +196,8 @@ pub(crate) fn begin(app: &AppHandle, patcher: &Patcher, site: &Site, wanted: Wan
     }
     // The patch and the folder it is for are taken from the same look, in one breath. A
     // folder that is changed in this very moment is not given the patch of the one before.
-    let (picked, folder, continued) = {
+    // So is the version the folder is at, as the screen shows it.
+    let (picked, folder, continued, from) = {
         let world = outside(patcher, site).world;
         let flow = site.flow.lock().unwrap();
         let facts = flow.facts(&world);
@@ -175,7 +205,8 @@ pub(crate) fn begin(app: &AppHandle, patcher: &Patcher, site: &Site, wanted: Wan
         let folder =
             flow.status.as_ref().and_then(|status| status.install_dir.clone()).ok_or_else(Refusal::no_folder)?;
         let continued = picked.address().is_some_and(|address| facts.continues(address));
-        (picked, folder, continued)
+        let from = flow.status.as_ref().and_then(|status| status.version.clone());
+        (picked, folder, continued, from)
     };
     let (install_dir, place) = (PathBuf::from(&folder), patcher.place(site).ok_or_else(Refusal::no_folder)?);
     let fetch = match &picked.patch {
@@ -261,12 +292,13 @@ pub(crate) fn begin(app: &AppHandle, patcher: &Patcher, site: &Site, wanted: Wan
     tell_app(app, patcher);
 
     let app = app.clone();
-    std::thread::spawn(move || run(&app, place, install_dir, fetch));
+    std::thread::spawn(move || run(&app, place, install_dir, fetch, from));
     Ok(())
 }
 
 /// A run, from its turn at the folder to its end. The site it is of is the one at `place`.
-fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch) {
+/// `from` is the version the folder was at as the run was begun, as the screen showed it.
+fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch, from: Option<String>) {
     let patcher = app.state::<Patcher>();
     let site = &patcher.sites[place];
     let stop = patcher.stop.clone();
@@ -283,7 +315,7 @@ fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch) {
     let options = Options { install_dir, source, immediate: wishes.immediate, storage: wishes.storage.choice() };
     let mut reporter = Reporter::new(app.clone(), place);
     reporter.download_to = dest.clone();
-    reporter.patch = file_at(&fetch.url).to_owned();
+    reporter.screen.patch = file_at(&fetch.url).to_owned();
     // A run of this same patch that was left unfinished is carried on: the bar starts
     // where it had come to and the time already spent counts, also after the app was
     // closed in between.
@@ -294,7 +326,7 @@ fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch) {
     let recorded = left_run(site, &options.install_dir, &id);
     let left = recorded.clone().filter(|_| work);
     if let Some(left) = &left {
-        reporter.floor = left.percent;
+        reporter.screen.floor = left.percent;
         reporter.before = left.active;
     }
     // A folder that a run left partly new takes only the rest of that same patch; the
@@ -326,7 +358,7 @@ fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch) {
             measure
         }
     };
-    reporter.tried = half_patched;
+    reporter.screen.tried = half_patched;
     if !half_patched {
         record_run_target(site, &options.install_dir, fetch.known.as_ref().filter(|_| !fetch.given), &fetch.url);
     }
@@ -370,6 +402,8 @@ fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch) {
         Err(err) => Err(err),
     };
     reporter.time_step(None);
+    // Where the run was, and what it had done to the folder, as far as a run that failed says.
+    let (step, traces) = (reporter.screen.begun.then(|| reporter.step()), reporter.traces);
     let seconds = reporter.active().as_secs();
     // What the patch changed is counted over every run of it, as its time is.
     let result = result.map(|outcome| {
@@ -380,6 +414,13 @@ fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch) {
         Ok(outcome) => {
             let way = if outcome.immediate { ", replaced as they were built" } else { "" };
             reporter.log(&format!("done, {} file(s) changed{way}", outcome.files_changed));
+            // What the patch says of the game's files is added to what is known of them,
+            // where it adds something: the patch file itself is gone with the work folder
+            // by now, and what the engine read of it is what there is.
+            let learning = reporter.plan.take().map(|plan| learn(site, fetch.known.as_ref(), &plan));
+            if let Some(line) = learning.and_then(|learning| learning.line()) {
+                reporter.log(&line);
+            }
             forget_left_run(site, &options.install_dir);
             *site.report.lock().unwrap() = Some(report_text(app, &reporter.measure, seconds, outcome));
         }
@@ -403,7 +444,8 @@ fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch) {
     let rests = matches!(&result, Err(Error::Stopped)) && unfinished;
     taskbar_progress(app, rests.then(|| (ProgressBarStatus::Paused, reporter.percent())));
 
-    let end = match result {
+    // A run that failed, or was turned down once it had begun, is also said as text to copy.
+    let (end, failure_text) = match result {
         Ok(outcome) => {
             // Where the patch left the install is remembered, when it is known where that
             // is: for a patch the app found, and for one of the client's own that the user
@@ -414,21 +456,38 @@ fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch) {
                     record_minor(site, &options.install_dir, target.version, minor);
                 }
             }
+            // That this app patched the folder last, and when, is said with its version from
+            // now on: by the clock of this PC, at the moment the run finished.
+            let finished = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+            record_patched(site, &options.install_dir, patched(&fetch, finished));
             // The install changed; work out afresh what it can take next.
             site.forget_found();
-            RunEnd::Done { seconds, files: outcome.files_changed }
+            (RunEnd::Done { seconds, files: outcome.files_changed }, None)
         }
-        Err(Error::Stopped) => RunEnd::Stopped,
+        Err(Error::Stopped) => (RunEnd::Stopped, None),
         Err(err) => {
             let (message, details) = describe_run_error(site.client.title, &err, half_patched);
-            match turned_down(&err) {
-                true => RunEnd::Refused { message, details },
+            let install = &options.install_dir;
+            let way = Way { chosen: options.immediate, half_patched };
+            let begun = Begun { fetch: &fetch, install, from, way };
+            let left = (mfp_engine::run::half_patched(install), mfp_engine::run::cut_off(install));
+            let failure = failure_of(site, begun, &err, &message, step, &traces, left);
+            // Said by the clock of this PC, at the moment the run ended.
+            let ended = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+            let text = failed::text(&app.package_info().version.to_string(), ended, &failure);
+            let end = match turned_down(&err) {
+                true => RunEnd::Refused { message, details, short_of_room: short_of_room_alone(&err, way) },
                 false => RunEnd::Failed { message, details },
-            }
+            };
+            (end, Some(text))
         }
     };
     drop(awake);
     drop(busy);
+    // What the run read of the patch it was given the address of is of no use to the looks,
+    // which measure the patch a check found.
+    let plan = reporter.plan.take().filter(|_| !fetch.given);
+    let looked = look_at_end(site, &end, &dest, plan, |site| look_after_run(&patcher, site));
 
     // Someone who is not looking at the window is told how it ended. Not someone who closed
     // the window on the run: the app goes.
@@ -436,14 +495,8 @@ fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch) {
     let away = app
         .get_webview_window("main")
         .is_some_and(|window| window.is_minimized().unwrap_or(false) || !window.is_focused().unwrap_or(true));
-    let word = match &end {
-        RunEnd::Done { .. } => Some("패치가 완료되었습니다."),
-        RunEnd::Failed { .. } => Some("패치에 실패했습니다."),
-        // A run that was turned down says what was in the way, as its dialog does.
-        RunEnd::Refused { message, .. } => message.lines().next(),
-        RunEnd::Stopped => None,
-    };
-    if let Some(word) = word.filter(|_| away && !leaving()) {
+    let alert = patcher.settings.lock().unwrap().patch_alert;
+    if let Some(word) = ended_word(&end, alert).filter(|_| away && !leaving()) {
         notify(app, site, word);
     }
     // The run gives up its turn in the same breath as its end is taken in, so that nothing
@@ -456,7 +509,7 @@ fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch) {
         // and the screen stays as it is until then.
         let leaves = leaving();
         if !leaves {
-            flow.end(end, Instant::now());
+            take_end(site, flow, looked, end, failure_text, Instant::now());
         }
         leaves
     });
@@ -465,6 +518,126 @@ fn run(app: &AppHandle, place: usize, install_dir: PathBuf, fetch: Fetch) {
         return;
     }
     tell_app(app, &patcher);
+}
+
+/// What a run set out as, for what is said of it should it fail: the patch, the install
+/// folder, the version the folder was at as the run was begun (as the screen showed it), and
+/// the way the run goes.
+struct Begun<'a> {
+    fetch: &'a Fetch,
+    install: &'a Path,
+    from: Option<String>,
+    way: Way,
+}
+
+/// What is said of a run that set out as `begun` and failed as `err`, which the screen says
+/// as `message`. The run was at `step` as the screen showed it, and had gone through
+/// `traces`. `left` is what the engine says of the folder once the run has ended: that a run
+/// left it partly new, and that an apply in it is still to be undone; see [`folder_left`].
+fn failure_of(
+    site: &Site,
+    begun: Begun,
+    err: &Error,
+    message: &str,
+    step: Option<Stage>,
+    traces: &Traces,
+    (half_patched, cut_off): (bool, bool),
+) -> Failed {
+    let Begun { fetch, install, from, way } = begun;
+    Failed {
+        server: site.client.server,
+        step,
+        cause: cause(message, install),
+        from,
+        to: fetch.known.as_ref().map(|target| target.label.clone()),
+        // A folder that a run left partly new goes on the immediate way, whatever was
+        // chosen; see `Options::immediate`.
+        immediate: way.half_patched || way.chosen,
+        folder: folder_left(traces, way.half_patched, half_patched, cut_off),
+        files: files_named(err, install),
+    }
+}
+
+/// The look at the folder of `site` that is made once a run that ended as `end` has ended, and
+/// before the run gives up its turn, by `look`. Made for a run that went the usual way and was
+/// turned down for room alone: the screen that says so then says at once whether the
+/// immediate way has that room (see [`take_end`]), and does not change under the user a
+/// moment later. Such a run hands on `plan`, what it read of its patch file `dest`, so that
+/// the file is not read again for that. Any other end has no look made here: the desk makes
+/// one once the run has given up its turn.
+fn look_at_end(
+    site: &Site,
+    end: &RunEnd,
+    dest: &Path,
+    plan: Option<Arc<Plan>>,
+    look: impl FnOnce(&Site) -> Status,
+) -> Option<Status> {
+    if !matches!(end, RunEnd::Refused { short_of_room: true, .. }) {
+        return None;
+    }
+    if let Some(plan) = plan {
+        read_by_run(site, dest, Arc::unwrap_or_clone(plan));
+    }
+    Some(look(site))
+}
+
+/// Takes in how the run of `site` on the screen of `flow` ended, at `now`. The text of a run
+/// that failed (`failure_text`) is kept under the number [`Flow::end`] gave its failure: the
+/// page asks for it by that number, and it is there before the page is told of the failure.
+/// Any other end keeps none.
+///
+/// A look at the folder that was made once the run had ended (`looked`) is taken in after the
+/// end, as the desk's first look after a run would be: of another folder, it takes the run
+/// off the screen with the folder it was of. The screen that says how the run ended goes by
+/// the folder as the run left it, and whether the immediate way is offered for the run is
+/// decided by that look, once; see [`Flow::decide_offer`]. The page is told of it all at once.
+fn take_end(
+    site: &Site,
+    flow: &mut Flow,
+    looked: Option<Status>,
+    end: RunEnd,
+    failure_text: Option<String>,
+    now: Instant,
+) {
+    flow.end(end, now);
+    if let Some(status) = looked {
+        take_look(site, flow, status, now);
+    }
+    flow.decide_offer();
+    let shown = flow.run.as_ref().and_then(|run| run.failure.as_ref()).map(|failure| failure.id);
+    keep(site, shown.zip(failure_text));
+}
+
+/// Whether a run that went `way` and ended with `err` went the usual way and was turned down
+/// for room on the drive, and for nothing else. The immediate way may have that room; see
+/// [`crate::shown`]. A folder that a run left partly new goes the immediate way already.
+fn short_of_room_alone(err: &Error, way: Way) -> bool {
+    let usual = !way.chosen && !way.half_patched;
+    let room_alone = |problems: &[preflight::Problem]| {
+        !problems.is_empty()
+            && problems.iter().all(|problem| matches!(problem, preflight::Problem::NotEnoughSpace { .. }))
+    };
+    usual && matches!(err, Error::Blocked(problems) if room_alone(problems))
+}
+
+/// What the notification of a run that ended as `end` says, where `alert` shows one. A run
+/// that failed, or was turned down once it had begun, is a failure. One that was paused is
+/// told of by none.
+fn ended_word(end: &RunEnd, alert: PatchAlert) -> Option<&str> {
+    let (word, failure) = match end {
+        RunEnd::Done { .. } => (Some("패치가 완료되었습니다."), false),
+        RunEnd::Failed { .. } => (Some("패치에 실패했습니다."), true),
+        // A run that was turned down says what was in the way, as its dialog does.
+        RunEnd::Refused { message, .. } => (message.lines().next(), true),
+        RunEnd::Stopped => (None, false),
+    };
+    word.filter(|_| alert.shows(failure))
+}
+
+/// What is written down of a run of `fetch` that finished applying it at `at`, in seconds
+/// since 1970: where the patch led to, as far as that is known.
+fn patched(fetch: &Fetch, at: u64) -> Patched {
+    Patched { to: fetch.known.as_ref().map(|target| (target.version, target.minor)), at }
 }
 
 /// Keeps Windows from going to sleep for as long as it lives. The display may still turn
@@ -603,11 +776,22 @@ fn status_of(stage: Stage) -> &'static str {
     }
 }
 
-/// Turns engine events into at most a dozen UI updates per second.
-struct Reporter {
-    app: AppHandle,
-    /// The place of the run's site among the app's sites.
-    place: usize,
+/// When the screen is told of what an event of the engine changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Due {
+    /// At once: another step has begun, or a download turned out to be one after all.
+    Now,
+    /// With the next word the pace of the screen allows.
+    InTurn,
+    /// Not before the next event. A step that builds new files has named the next file, and
+    /// what comes next says how far that file is: its first figure, or that it was put in
+    /// place whole. Until then the line would name it without a figure.
+    Later,
+}
+
+/// What a run's screen shows of it, as the engine's events have it: the step, its figures and
+/// the bar, and the activity line with the figures of the file it names.
+struct Screen {
     /// The run has said which step it is at. Until then it has no step.
     begun: bool,
     stage: Stage,
@@ -617,15 +801,19 @@ struct Reporter {
     kept: u64,
     /// What is being worked on right now, as the line above the bar words it.
     doing: Option<String>,
+    /// How far the new file `doing` names has got, in a step that builds new files one at a
+    /// time: as the engine counts its bytes, whole where it was found built or put in place.
+    building: Option<Figures>,
     /// That line as the screen has it, and since when. It follows `doing` at a pace that can
     /// be read.
     shown: Option<String>,
     shown_at: Instant,
+    /// The figures of the file on that line, once the engine has gone on from it while the
+    /// line still holds it. The new files are built one at a time, so the file is finished
+    /// by then.
+    held: Option<Figures>,
     /// The patch file's name, as its address has it. The first two steps work on that file.
     patch: String,
-    last_emit: Instant,
-    /// Where the patch file is downloaded to.
-    download_to: PathBuf,
     /// The download at work found the patch file there whole and has fetched nothing; see
     /// [`shown_step`].
     whole: bool,
@@ -636,6 +824,203 @@ struct Reporter {
     /// the run that left the folder partly new, which this one takes up without trying
     /// again. The build then has that much less of the bar, in both of them alike.
     tried: bool,
+    /// What the patch file does, once the engine has read it: how long each new file is.
+    plan: Option<Arc<Plan>>,
+}
+
+impl Screen {
+    fn new(now: Instant) -> Screen {
+        Screen {
+            begun: false,
+            stage: Stage::Download,
+            done: 0,
+            total: 0,
+            kept: 0,
+            doing: None,
+            building: None,
+            shown: None,
+            shown_at: now,
+            held: None,
+            patch: String::new(),
+            whole: false,
+            floor: 0.0,
+            tried: false,
+            plan: None,
+        }
+    }
+
+    /// Takes in what the engine says, and says when the screen is to be told of it.
+    /// `patch_here` says whether the patch file is on this PC whole as the download begins.
+    fn hear(&mut self, event: &Event, patch_here: bool) -> Due {
+        match event {
+            Event::Stage(stage) => {
+                self.begun = true;
+                self.tried |= *stage == Stage::Trial;
+                (self.stage, self.done, self.total, self.kept) = (*stage, 0, 0, 0);
+                self.whole = *stage == Stage::Download && patch_here;
+                // The first two steps work on the patch file itself; the others name a game
+                // file each as they go. The line and the figures of a file go together.
+                let on_patch = matches!(stage, Stage::Download | Stage::VerifyPatch) && !self.patch.is_empty();
+                self.doing = on_patch.then(|| self.line(&self.patch));
+                (self.building, self.shown, self.held) = (None, None, None);
+                Due::Now
+            }
+            Event::Progress { done, total } => {
+                // The file that was here is not the one the server has now, and is fetched
+                // after all. From here on the step shows for what it is.
+                let fetched = self.stage == Stage::Download && self.whole && done < total;
+                if fetched {
+                    self.whole = false;
+                    self.doing = (!self.patch.is_empty()).then(|| self.line(&self.patch));
+                    self.shown = None;
+                }
+                (self.done, self.total) = (*done, *total);
+                if fetched { Due::Now } else { Due::InTurn }
+            }
+            Event::File(name) => {
+                let builds = self.builds();
+                if builds {
+                    self.go_on();
+                }
+                self.doing = Some(self.line(name));
+                self.building = None;
+                if builds { Due::Later } else { Due::InTurn }
+            }
+            Event::FileProgress { done, total } => {
+                self.building = Some(Figures { done: *done, total: *total });
+                Due::InTurn
+            }
+            // Found already built: it is being checked, not made, and is whole.
+            Event::Kept { name, bytes } => {
+                self.kept += bytes;
+                self.go_on();
+                self.doing = Some(format!("검사 중: {name}"));
+                self.building = Some(Figures { done: *bytes, total: *bytes });
+                Due::InTurn
+            }
+            // The immediate way puts a file it built in place as it goes, under its name: whole.
+            Event::Placed { name } => {
+                if self.builds() && self.building.is_none() && self.doing.as_ref() == Some(&self.line(name)) {
+                    let length =
+                        self.plan.as_ref().and_then(|plan| plan.entries.iter().find(|entry| entry.name == *name));
+                    let total = length.map_or(0, |entry| entry.new_len());
+                    self.building = Some(Figures { done: total, total });
+                }
+                Due::InTurn
+            }
+            Event::Plan(plan) => {
+                self.plan = Some(Arc::clone(plan));
+                Due::InTurn
+            }
+            Event::Space { .. } | Event::Restored(_) | Event::Storage { .. } => Due::InTurn,
+        }
+    }
+
+    /// The step builds new files one at a time, and counts the bytes of each.
+    fn builds(&self) -> bool {
+        matches!(self.stage, Stage::Trial | Stage::Rebuild)
+    }
+
+    /// The engine goes on to another file. Where the line holds the one it was on, that file
+    /// is finished, and is shown so for as long as the line holds it.
+    fn go_on(&mut self) {
+        if self.shown == self.doing {
+            self.held = self.building.map(Figures::finished);
+        }
+    }
+
+    /// Brings the line up to what is being worked on, `now` that the screen is told: at once
+    /// where it shows nothing, and otherwise once it has shown what it has long enough to be
+    /// read.
+    fn show(&mut self, now: Instant) {
+        let free = self.shown.is_none() || now.saturating_duration_since(self.shown_at) >= NAME_HOLD;
+        if free && self.shown != self.doing {
+            self.shown = self.doing.clone();
+            self.shown_at = now;
+        }
+    }
+
+    /// Shows what is being worked on, without waiting: for where a run that ends comes to.
+    fn settle(&mut self) {
+        self.shown = self.doing.clone();
+    }
+
+    /// The step as the screen is told it; see [`shown_step`].
+    fn step(&self) -> Stage {
+        shown_step(self.stage, self.whole)
+    }
+
+    /// The activity line for `name` in the current step, worded the way the game's own
+    /// patcher words it: `생성 중: Map001.wz`.
+    fn line(&self, name: &str) -> String {
+        let doing = match self.step() {
+            Stage::Download => "다운로드 중",
+            Stage::VerifyPatch | Stage::VerifyInstall => "검사 중",
+            Stage::Trial => "확인 중",
+            Stage::Rebuild => "생성 중",
+            Stage::Apply => "반영 중",
+        };
+        format!("{doing}: {name}")
+    }
+
+    /// Where the bar stands, 0 to 100.
+    fn standing(&self) -> f64 {
+        let step = self.step();
+        // The figures of a download that is not shown as one are not those of the step that
+        // is shown in its place, which has yet to begin.
+        let part = if step != self.stage || self.total == 0 { 0.0 } else { self.done as f64 / self.total as f64 };
+        bar(stretch(step, self.tried), part, self.floor)
+    }
+
+    /// Where the bar stands as the screen writes it: in whole percent.
+    fn percent(&self) -> u64 {
+        self.standing().floor() as u64
+    }
+
+    /// How far the file the line shows has got, where its own bytes are counted. The patch
+    /// file is the step's whole work while it is downloaded and checked, once it is known
+    /// how long it is. A new file is as the engine counts it, and a file that the line still
+    /// holds after the engine has gone on from it is finished. The game's files are checked
+    /// many at once, and new files are put in place whole: neither has figures of its own.
+    fn file(&self) -> Option<Figures> {
+        self.shown.as_ref()?;
+        let step = self.step();
+        match step {
+            Stage::Download | Stage::VerifyPatch => {
+                (step == self.stage && self.total > 0).then_some(Figures { done: self.done, total: self.total })
+            }
+            Stage::Trial | Stage::Rebuild if self.shown == self.doing => self.building,
+            Stage::Trial | Stage::Rebuild => self.held,
+            Stage::VerifyInstall | Stage::Apply => None,
+        }
+    }
+
+    fn snapshot(&self) -> Progress {
+        let step = self.step();
+        Progress {
+            percent: self.standing(),
+            step: self.begun.then(|| step.into()),
+            status: if self.begun { status_of(step) } else { "" },
+            done: self.done,
+            total: self.total,
+            worked: self.done.saturating_sub(self.kept),
+            // A step that has named no file yet shows none, not the last one of the step before.
+            activity: self.shown.clone().unwrap_or_default(),
+            file: self.file(),
+        }
+    }
+}
+
+/// Turns engine events into at most a dozen UI updates per second.
+struct Reporter {
+    app: AppHandle,
+    /// The place of the run's site among the app's sites.
+    place: usize,
+    /// What the screen shows of the run.
+    screen: Screen,
+    last_emit: Instant,
+    /// Where the patch file is downloaded to.
+    download_to: PathBuf,
     /// How long this patch has been worked on: in earlier runs, and since this one began.
     before: Duration,
     started: Instant,
@@ -649,6 +1034,12 @@ struct Reporter {
     on_record: Option<u64>,
     /// Game files this run has put in place for good so far; see [`placed_by`].
     placed: usize,
+    /// What the run has done to the install folder so far, for what a run that fails says
+    /// it left of it; see [`folder_left`].
+    traces: Traces,
+    /// What the patch file does, once the engine has read it. A run that goes through
+    /// adds it to what is known of the game's files; see [`learn`].
+    plan: Option<Arc<Plan>>,
     /// Record of this run, kept for troubleshooting.
     log: Option<std::fs::File>,
     /// How the patch has gone, for the measurement that can be copied when it is done.
@@ -680,20 +1071,9 @@ impl Reporter {
         Reporter {
             app,
             place,
-            begun: false,
-            stage: Stage::Download,
-            done: 0,
-            total: 0,
-            kept: 0,
-            doing: None,
-            shown: None,
-            shown_at: now,
-            patch: String::new(),
+            screen: Screen::new(now),
             last_emit: now,
             download_to: PathBuf::new(),
-            whole: false,
-            floor: 0.0,
-            tried: false,
             before: Duration::ZERO,
             started: now,
             told: 0.0,
@@ -701,6 +1081,8 @@ impl Reporter {
             saved_at: now,
             on_record: None,
             placed: 0,
+            traces: Traces::default(),
+            plan: None,
             log,
             measure: Measure::default(),
             timing: None,
@@ -722,7 +1104,7 @@ impl Reporter {
     fn time_step(&mut self, next: Option<Stage>) {
         let now = Instant::now();
         if let Some((stage, since)) = self.timing.take()
-            && went_through(stage, self.whole)
+            && went_through(stage, self.screen.whole)
             && let Some(at) = STEPS.iter().position(|(step, _)| *step == stage)
         {
             self.measure.steps[at] += now - since;
@@ -732,88 +1114,57 @@ impl Reporter {
 
     fn handle(&mut self, event: Event) {
         self.placed += placed_by(&event);
-        let urgent = match event {
+        self.traces.heard(&event);
+        match &event {
             Event::Stage(stage) => {
                 self.log(&format!("step {stage:?}"));
-                self.begun = true;
-                self.tried |= stage == Stage::Trial;
-                self.time_step(Some(stage));
+                // Timed by what the screen had of the step before, which it is about to leave.
+                self.time_step(Some(*stage));
                 self.downloaded_to = None;
-                (self.stage, self.done, self.total, self.kept) = (stage, 0, 0, 0);
-                self.whole = stage == Stage::Download && self.download_to.is_file();
-                // The first two steps work on the patch file itself; the others name a game
-                // file each as they go.
-                let on_patch = matches!(stage, Stage::Download | Stage::VerifyPatch) && !self.patch.is_empty();
-                self.doing = on_patch.then(|| self.line(&self.patch));
-                self.shown = None;
-                true
             }
-            Event::Progress { done, total } => {
-                let mut fetched = false;
-                if self.stage == Stage::Download {
-                    // The first figure of the step is what was on disk before it. Only what
-                    // comes on top of that arrived now.
-                    if let Some(before) = self.downloaded_to {
-                        self.measure.downloaded += done.saturating_sub(before);
-                    }
-                    self.downloaded_to = Some(done);
-                    // The file that was here is not the one the server has now, and is
-                    // fetched after all. From here on the step shows for what it is.
-                    fetched = self.whole && done < total;
-                    if fetched {
-                        self.whole = false;
-                        self.doing = (!self.patch.is_empty()).then(|| self.line(&self.patch));
-                        self.shown = None;
-                    }
+            Event::Progress { done, .. } if self.screen.stage == Stage::Download => {
+                // The first figure of the step is what was on disk before it. Only what
+                // comes on top of that arrived now.
+                if let Some(before) = self.downloaded_to {
+                    self.measure.downloaded += done.saturating_sub(before);
                 }
-                (self.done, self.total) = (done, total);
-                fetched
-            }
-            Event::File(name) => {
-                self.doing = Some(self.line(&name));
-                false
-            }
-            // Found already built: it is being checked, not made.
-            Event::Kept { name, bytes } => {
-                self.kept += bytes;
-                self.doing = Some(format!("검사 중: {name}"));
-                false
+                self.downloaded_to = Some(*done);
             }
             Event::Placed { .. } => {
                 // A file that went in ahead of the others stays there whatever becomes of
                 // the run. It is on record at once, so that the count holds when the app is
                 // cut off. Those of the apply are named together when it is finished: the
                 // run is done the next moment, and its record goes with it.
-                if self.stage != Stage::Apply {
+                if self.screen.stage != Stage::Apply {
                     self.save();
                 }
-                false
             }
             Event::Space { needed, available } => {
                 self.log(&format!("space needed {needed} bytes, available {available} bytes"));
-                false
             }
-            Event::Restored(_) => {
-                self.log("restored the install folder after an interrupted apply");
-                false
-            }
+            Event::Restored(_) => self.log("restored the install folder after an interrupted apply"),
             Event::Storage { file_system, seek_ms, slow, readers, checkers, unbuffered } => {
                 let seek = seek_ms.map_or("seek not measured".to_owned(), |ms| format!("seek {ms:.2} ms"));
                 let (kind, reads) =
-                    (if slow { "slow" } else { "fast" }, if unbuffered { "unbuffered" } else { "buffered" });
+                    (if *slow { "slow" } else { "fast" }, if *unbuffered { "unbuffered" } else { "buffered" });
                 self.log(&format!(
                     "storage {file_system}, {seek}, {kind}: {readers} readers, {checkers} checkers, {reads}"
                 ));
-                self.measure.storage = Some(Storage { file_system, seek_ms, slow, readers, checkers });
-                false
+                let (file_system, seek_ms, readers, checkers) = (file_system.clone(), *seek_ms, *readers, *checkers);
+                self.measure.storage = Some(Storage { file_system, seek_ms, readers, checkers });
             }
+            Event::Plan(plan) => self.plan = Some(Arc::clone(plan)),
+            _ => {}
+        }
+        let patch_here = matches!(event, Event::Stage(Stage::Download)) && self.download_to.is_file();
+        let urgent = match self.screen.hear(&event, patch_here) {
+            Due::Now => true,
+            Due::InTurn => false,
+            Due::Later => return,
         };
         if urgent || self.last_emit.elapsed() >= Duration::from_millis(80) {
             self.last_emit = Instant::now();
-            if (self.shown.is_none() || self.shown_at.elapsed() >= NAME_HOLD) && self.shown != self.doing {
-                self.shown = self.doing.clone();
-                self.shown_at = self.last_emit;
-            }
+            self.screen.show(self.last_emit);
             self.tell(urgent);
             // The taskbar shows the figure the screen shows, and is only told when that
             // changes: a whole percent at a time.
@@ -828,7 +1179,7 @@ impl Reporter {
     /// Tells the site where the run is, and through it the screen. A figure the record does
     /// not have yet is written down first, and at once when `urgent`; see [`record_due`].
     fn tell(&mut self, urgent: bool) {
-        let progress = self.snapshot();
+        let progress = self.screen.snapshot();
         self.told = progress.percent;
         if urgent || record_due(self.on_record, self.told, self.saved_at.elapsed()) {
             self.save();
@@ -839,48 +1190,12 @@ impl Reporter {
 
     /// Where the bar stands as the screen writes it: in whole percent.
     fn percent(&self) -> u64 {
-        self.standing().floor() as u64
+        self.screen.percent()
     }
 
     /// The step as the screen is told it; see [`shown_step`].
     fn step(&self) -> Stage {
-        shown_step(self.stage, self.whole)
-    }
-
-    /// The activity line for `name` in the current step, worded the way the game's own
-    /// patcher words it: `생성 중: Map001.wz`.
-    fn line(&self, name: &str) -> String {
-        let doing = match self.step() {
-            Stage::Download => "다운로드 중",
-            Stage::VerifyPatch | Stage::VerifyInstall => "검사 중",
-            Stage::Trial => "확인 중",
-            Stage::Rebuild => "생성 중",
-            Stage::Apply => "반영 중",
-        };
-        format!("{doing}: {name}")
-    }
-
-    /// Where the bar stands, 0 to 100.
-    fn standing(&self) -> f64 {
-        let step = self.step();
-        // The figures of a download that is not shown as one are not those of the step that
-        // is shown in its place, which has yet to begin.
-        let part = if step != self.stage || self.total == 0 { 0.0 } else { self.done as f64 / self.total as f64 };
-        bar(stretch(step, self.tried), part, self.floor)
-    }
-
-    fn snapshot(&self) -> Progress {
-        let step = self.step();
-        Progress {
-            percent: self.standing(),
-            step: self.begun.then(|| step.into()),
-            status: if self.begun { status_of(step) } else { "" },
-            done: self.done,
-            total: self.total,
-            worked: self.done.saturating_sub(self.kept),
-            // A step that has named no file yet shows none, not the last one of the step before.
-            activity: self.shown.clone().unwrap_or_default(),
-        }
+        self.screen.step()
     }
 
     /// How long this patch has been worked on, pauses and restarts of the app not counted.
@@ -891,7 +1206,7 @@ impl Reporter {
     /// A run that ends unfinished says where it really came to. What the screen got last may
     /// be a moment old, and what is written down for the next run has to be the same figure.
     fn settle(&mut self) {
-        self.shown = self.doing.clone();
+        self.screen.settle();
         self.tell(true);
     }
 
@@ -917,7 +1232,13 @@ impl Reporter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::made::Registered;
+    use crate::flow::{Phase, World};
+    use crate::made::{Registered, game_at, no_install, patch_found_in, patch_to, room_for_immediate_only};
+    use crate::offer::{CheckEnd, Checked};
+    use crate::scratch::Scratch;
+    use crate::shown::ButtonKind;
+    use crate::state::{Availability, Step};
+    use mfp_engine::plan::{Action, Entry};
 
     fn begins(name: &str) -> Event {
         Event::File(name.to_owned())
@@ -1088,6 +1409,25 @@ mod tests {
         assert!(record_due(Some(69), 69.99, SAVE_EVERY));
     }
 
+    /// How a run ended is told as the user chose: every end but a pause, only the ends that
+    /// are failures (a run turned down once it had begun is one), or none.
+    #[test]
+    fn a_run_that_ended_is_told_of_as_the_patch_alert_says() {
+        let done = RunEnd::Done { seconds: 95, files: 718 };
+        let mismatch = "새 게임 파일 검사에 실패했습니다.";
+        let failed = RunEnd::Failed { message: mismatch.to_owned(), details: Vec::new() };
+        let no_room = "디스크 공간이 부족합니다.\nC: 드라이브의 여유 공간을 34.6GB 이상 확보해 주세요(현재 15.8GB).";
+        let refused = RunEnd::Refused { message: no_room.to_owned(), details: Vec::new(), short_of_room: true };
+        let ends = [&done, &failed, &refused, &RunEnd::Stopped];
+        let told = |alert: PatchAlert| ends.map(|end| ended_word(end, alert));
+        let done_word = Some("패치가 완료되었습니다.");
+        let failed_word = Some("패치에 실패했습니다.");
+        let refused_word = Some("디스크 공간이 부족합니다.");
+        assert_eq!(told(PatchAlert::All), [done_word, failed_word, refused_word, None]);
+        assert_eq!(told(PatchAlert::Failures), [None, failed_word, refused_word, None]);
+        assert_eq!(told(PatchAlert::Off), [None; 4]);
+    }
+
     fn live() -> Site {
         Site::of(&mfp_kms::LIVE, PathBuf::from("data"), crate::harness::StandIns::default(), Registered::nowhere())
     }
@@ -1170,6 +1510,332 @@ mod tests {
         assert!(!found.given && found.id() == "00420to00421.patch");
     }
 
+    /// A run that went through is written down with where its patch led: a patch the app
+    /// found, or one of the client's own at an address the user gave, to its version and
+    /// minor. Of any other patch only the time is known.
+    #[test]
+    fn a_run_that_went_through_is_written_down_with_where_its_patch_led_as_far_as_that_is_known() {
+        let site = live();
+        let files = "https://maplestory.dn.nexoncdn.co.kr";
+        let at = 1_795_000_000;
+        let found = patch_at(&site, &format!("{files}/Patch/00422/00421to00422.patch"), 1000).unwrap();
+        assert_eq!(patched(&Fetch::found(&found), at), Patched { to: Some((422, None)), at });
+        let minor = Fetch::given(&site, &format!("{files}/Patch/00421/Minor/03to04.patch"), 200);
+        assert_eq!(patched(&minor, at), Patched { to: Some((421, Some(4))), at });
+        let other = Fetch::given(&site, &format!("{files}/Patch/00421/00420to00421-fix.patch"), 300);
+        assert_eq!(patched(&other, at), Patched { to: None, at });
+    }
+
+    /// The world as it is on a quiet day: nothing set, nothing at work, the game open.
+    fn world(now: Instant) -> World {
+        World {
+            auto_patch: false,
+            auto_start: false,
+            outdated: false,
+            run_at_work: false,
+            open: Some(true),
+            sees_open: true,
+            checking_files: false,
+            update_asked: true,
+            now,
+        }
+    }
+
+    /// The live game's site with its folder looked at and the patch to 1.2.422 on the server.
+    fn site_with_a_patch(now: Instant) -> Site {
+        let site = live();
+        {
+            let mut flow = site.flow.lock().unwrap();
+            flow.take_look(game_at(r"C:\Games\Maple"), now);
+            let (epoch, checked) =
+                (flow.folder_epoch, Checked { answer: patch_to("1.2.422"), end: CheckEnd::Answered });
+            assert!(flow.take_answer(epoch, checked, Some(true), now, 1_795_000_000_000, &|_| 0));
+        }
+        site
+    }
+
+    /// Begins the run of the patch the screen offers, and has it at work.
+    fn begin_run(flow: &mut Flow, now: Instant) {
+        let picked = pick(&flow.facts(&world(now)), None, flow.left()).expect("a patch to begin");
+        flow.begin(&picked, now);
+        flow.at_work();
+    }
+
+    /// The run has come to checking the game's files, and says so.
+    fn checking(flow: &mut Flow, now: Instant) {
+        let progress = Progress {
+            percent: 40.0,
+            step: Some(Step::VerifyInstall),
+            status: "게임 파일 검사 중",
+            done: 1,
+            total: 8,
+            worked: 1,
+            activity: "검사 중: Map001.wz".to_owned(),
+            file: None,
+        };
+        flow.hear(progress, now);
+    }
+
+    /// The number of the failure the screen of `flow` shows.
+    fn shown_as(flow: &Flow) -> Option<u64> {
+        flow.run.as_ref().and_then(|run| run.failure.as_ref()).map(|failure| failure.id)
+    }
+
+    /// The text of a run that failed, or was turned down once it had begun, is there under the
+    /// number the screen shows its failure with, once the screen shows it: on the screen of the
+    /// run, and on the ready screen a run that came to no step goes back to. Under no other
+    /// number.
+    #[test]
+    fn the_text_of_a_run_that_failed_is_kept_under_the_number_its_failure_is_shown_with() {
+        let now = Instant::now();
+        let mismatch = || RunEnd::Failed {
+            message: "새 게임 파일 검사에 실패했습니다.".to_owned(),
+            details: Vec::new(),
+        };
+        let no_room = RunEnd::Refused {
+            message: "디스크 공간이 부족합니다.".to_owned(),
+            details: Vec::new(),
+            short_of_room: true,
+        };
+        for (end, at_a_step, phase) in
+            [(mismatch(), true, Phase::Failed), (no_room, true, Phase::Failed), (mismatch(), false, Phase::Ready)]
+        {
+            let site = site_with_a_patch(now);
+            let mut flow = site.flow.lock().unwrap();
+            begin_run(&mut flow, now);
+            if at_a_step {
+                checking(&mut flow, now);
+            }
+            take_end(&site, &mut flow, None, end, Some("the text".to_owned()), now);
+            assert_eq!(flow.phase, phase);
+            let id = shown_as(&flow).expect("a failure on the screen");
+            assert_eq!(failed::kept(&site, id).as_deref(), Some("the text"), "{phase:?}");
+            assert_eq!(failed::kept(&site, id + 1), None, "{phase:?}");
+        }
+    }
+
+    /// Only a run that went the usual way and was turned down for room on the drive, and for
+    /// nothing else, is one the immediate way may be offered for.
+    #[test]
+    fn a_run_is_short_of_room_alone_only_when_it_went_the_usual_way_and_room_was_all_in_its_way() {
+        use mfp_engine::preflight::Problem;
+        let room = || Problem::NotEnoughSpace { volume: "C:".to_owned(), needed: 37_046_832_669, available: 17 << 30 };
+        let blocked = |problems: Vec<Problem>| Error::Blocked(problems);
+        let usual = Way { chosen: false, half_patched: false };
+        assert!(short_of_room_alone(&blocked(vec![room()]), usual));
+        // The immediate way that was chosen, and a folder that a run left partly new, which
+        // goes that way whatever was chosen.
+        for way in [Way { chosen: true, half_patched: false }, Way { chosen: false, half_patched: true }] {
+            assert!(!short_of_room_alone(&blocked(vec![room()]), way), "{way:?}");
+        }
+        // Something else in the way, with the room or in its place.
+        let others = [
+            Problem::GameRunning { names: vec!["MapleStory.exe".to_owned()] },
+            Problem::SpaceUnknown { volume: "C:".to_owned(), reason: "unreadable".to_owned() },
+            Problem::LeftoverWork { dir: PathBuf::from("work") },
+            Problem::ImmediateNeedsNtfs { file_system: "exFAT".to_owned() },
+        ];
+        for other in others {
+            assert!(!short_of_room_alone(&blocked(vec![room(), other.clone()]), usual), "{other:?}");
+            assert!(!short_of_room_alone(&blocked(vec![other.clone()]), usual), "{other:?}");
+        }
+        assert!(!short_of_room_alone(&blocked(Vec::new()), usual));
+        // Turned down as no check turns a run down, or not turned down at all.
+        let pinned = Error::PinnedToOtherPatch { pinned: "a".to_owned(), offered: "b".to_owned() };
+        for err in [pinned, Error::NewFileMismatch("Map001.wz".to_owned()), Error::Stopped] {
+            assert!(!short_of_room_alone(&err, usual), "{err}");
+        }
+    }
+
+    /// A run that went the usual way and was turned down for room alone ends on the screen of
+    /// the look that was made once it had ended. Where that look finds that the immediate way
+    /// has the room, the screen offers that way from the moment it says how the run ended.
+    /// Where it does not, or where no look was made, the run is tried again as any other.
+    #[test]
+    fn a_run_turned_down_for_room_alone_ends_offering_the_immediate_way_where_the_look_after_it_finds_the_room() {
+        let now = Instant::now();
+        let room_for_it = || room_for_immediate_only(game_at(r"C:\Games\Maple"));
+        let looks = [
+            (Some(room_for_it()), Some("즉시 패치 필요 공간: 4.2GB")),
+            // The immediate way is short of room as well, or the drive does not take it.
+            (Some(Status { immediate_fits: None, ..room_for_it() }), None),
+            (None, None),
+        ];
+        for (looked, offered) in looks {
+            let site = site_with_a_patch(now);
+            let mut flow = site.flow.lock().unwrap();
+            begin_run(&mut flow, now);
+            checking(&mut flow, now);
+            take_end(&site, &mut flow, looked, room_alone(), Some("the text".to_owned()), now);
+            assert_eq!(flow.phase, Phase::Failed);
+            let shown = crate::shown::shown(&flow.facts(&world(now)));
+            assert_eq!(shown.immediate_offer.as_deref(), offered);
+            let kind = if offered.is_some() { ButtonKind::Immediate } else { ButtonKind::Retry };
+            assert_eq!(shown.button.kind, kind);
+        }
+    }
+
+    /// A run that went the usual way and was turned down for room alone.
+    fn room_alone() -> RunEnd {
+        RunEnd::Refused {
+            message: "디스크 공간이 부족합니다.\nC: 드라이브의 여유 공간을 34.6GB 이상 확보해 주세요(현재 15.8GB)."
+                .to_owned(),
+            details: Vec::new(),
+            short_of_room: true,
+        }
+    }
+
+    /// A run turned down for room alone, where the look made once it had ended finds another
+    /// folder, or none: the run goes off the screen with the folder it was of, as it does at
+    /// the desk's first look after any run, and nothing of its failure is kept to be copied.
+    #[test]
+    fn a_run_turned_down_for_room_alone_goes_with_its_folder_where_the_look_after_it_finds_another() {
+        let now = Instant::now();
+        for looked in [game_at(r"D:\Games\Maple"), no_install()] {
+            let site = site_with_a_patch(now);
+            let mut flow = site.flow.lock().unwrap();
+            begin_run(&mut flow, now);
+            checking(&mut flow, now);
+            take_end(&site, &mut flow, Some(looked), room_alone(), Some("the text".to_owned()), now);
+            assert_eq!((flow.phase, flow.run.is_none()), (Phase::Ready, true));
+            assert_eq!(failed::kept(&site, 1), None);
+            let shown = crate::shown::shown(&flow.facts(&world(now)));
+            assert_eq!(shown.immediate_offer, None);
+        }
+    }
+
+    /// The look at the folder once a run has ended is made for a run that went the usual way
+    /// and was turned down for room alone, and for no other end. That run hands on what it read
+    /// of its patch file: the look knows what a run of it needs, and has nothing left to read.
+    #[test]
+    fn only_a_run_turned_down_for_room_alone_is_looked_after_and_hands_on_what_it_read() {
+        let scratch = Scratch::new("look-at-end");
+        let (site, _, target, dest) = patch_found_in(&scratch);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, vec![0u8; 1000]).unwrap();
+        let plan = || {
+            let plan = Plan {
+                layout: mfp_engine::plan::Layout::Table,
+                originals: Default::default(),
+                entries: Vec::new(),
+                contents_len: 0,
+                reach: Default::default(),
+            };
+            Some(Arc::new(plan))
+        };
+        // What a run of it needs, as the look is told it, on an NTFS drive with 20 GB free.
+        let room = |_: &Site, _: &Path, _: &Path| Some(mfp_engine::run::Room { safe: u64::MAX, immediate: 1 });
+        let drive = |_: &Path| {
+            let ntfs = mfp_engine::storage::Volume { file_system: "NTFS".to_owned(), seek_ms: None, slow: false };
+            (Some(20 << 30), ntfs)
+        };
+        let look = |site: &Site| crate::ready::look_by(site, false, false, &room, &drive);
+        let read = |site: &Site| site.read.lock().unwrap().read.as_ref().map(|(file, len, _)| (file.clone(), *len));
+
+        let refused = |short_of_room| RunEnd::Refused { message: "a".to_owned(), details: Vec::new(), short_of_room };
+        let went_wrong = RunEnd::Failed { message: "a".to_owned(), details: Vec::new() };
+        for end in [refused(false), went_wrong, RunEnd::Stopped, RunEnd::Done { seconds: 95, files: 718 }] {
+            assert!(look_at_end(&site, &end, &dest, plan(), |_| panic!("looked at")).is_none(), "{end:?}");
+            assert_eq!(read(&site), None, "{end:?}");
+        }
+
+        let looked = look_at_end(&site, &refused(true), &dest, plan(), look).expect("a look");
+        assert_eq!((looked.unread_patch.as_deref(), looked.immediate_fits), (None, Some((1, 20 << 30))));
+        assert_eq!(read(&site), Some((dest.clone(), 1000)));
+
+        // Taken in with the end of that run, it has the screen offer the immediate way from the
+        // moment the screen says how the run ended. The run began on a look that did not know
+        // yet what it needs.
+        let now = Instant::now();
+        let mut flow = site.flow.lock().unwrap();
+        flow.take_look(crate::ready::look_by(&site, false, false, &|_, _, _| None, &drive), now);
+        let answer = Availability { target: Some(target), latest: Some("Ver 1.2.422".to_owned()), error: None };
+        let checked = Checked { answer, end: CheckEnd::Answered };
+        let epoch = flow.folder_epoch;
+        assert!(flow.take_answer(epoch, checked, Some(true), now, 1_795_000_000_000, &|_| 0));
+        begin_run(&mut flow, now);
+        checking(&mut flow, now);
+        take_end(&site, &mut flow, Some(looked), refused(true), Some("the text".to_owned()), now);
+        let shown = crate::shown::shown(&flow.facts(&world(now)));
+        assert_eq!(shown.immediate_offer.as_deref(), Some("즉시 패치 필요 공간: 0.1GB"));
+        assert_eq!(shown.button.kind, ButtonKind::Immediate);
+    }
+
+    /// A run that went through, or was paused, leaves no text of a failure: not even that of
+    /// the run before it, which failed.
+    #[test]
+    fn a_run_that_went_through_or_was_paused_leaves_no_text_of_a_failure() {
+        let now = Instant::now();
+        for end in [RunEnd::Done { seconds: 95, files: 718 }, RunEnd::Stopped] {
+            let site = site_with_a_patch(now);
+            keep(&site, Some((1, "the run before".to_owned())));
+            let mut flow = site.flow.lock().unwrap();
+            begin_run(&mut flow, now);
+            checking(&mut flow, now);
+            take_end(&site, &mut flow, None, end.clone(), None, now);
+            assert_eq!(shown_as(&flow), None, "{end:?}");
+            assert_eq!(failed::kept(&site, 1), None, "{end:?}");
+        }
+    }
+
+    /// What is said of a run that failed: whose it was, where it was, the version the folder
+    /// was at as it was begun and the one its patch leads to, the way it went, and what it left
+    /// of the folder. A folder that a run left partly new goes on the immediate way, whatever
+    /// was chosen.
+    #[test]
+    fn a_run_that_failed_is_said_with_the_versions_it_went_between_and_the_way_it_went() {
+        let site = live();
+        let address = "https://maplestory.dn.nexoncdn.co.kr/Patch/00422/00421to00422.patch";
+        let fetch = Fetch::found(&patch_at(&site, address, 1000).unwrap());
+        let err = Error::NewFileMismatch("Map001.wz".to_owned());
+        let install = Path::new(r"C:\Nexon\Maple");
+        // The way the user chose, whether the folder was partly new as the run began, and
+        // whether it is once the run has ended.
+        let failure = |chosen, half_patched, marked| {
+            let (message, _) = describe_run_error(site.client.title, &err, half_patched);
+            let from = Some("Ver 1.2.421".to_owned());
+            let begun = Begun { fetch: &fetch, install, from, way: Way { chosen, half_patched } };
+            failure_of(&site, begun, &err, &message, Some(Stage::Rebuild), &Traces::default(), (marked, false))
+        };
+        // 02:24 on the 27th of November 2026, in Korea.
+        let said = |failure: &Failed| failed::text("0.1.0", 1_795_713_840, failure);
+        let expected = |way: &str, folder: &str| {
+            format!(
+                "\
+Maple Fast Patch 0.1.0 · 2026.11.27 02:24
+
+[패치 오류]
+서버              본섭
+단계              새 게임 파일 생성
+원인              새 게임 파일 검사에 실패했습니다.
+현재 버전         Ver 1.2.421
+대상 버전         Ver 1.2.422
+패치 방식         {way}
+폴더 상태         {folder}
+
+[관련 파일]
+Map001.wz"
+            )
+        };
+
+        // The usual way, which changes nothing before its apply.
+        let usual = failure(false, false, false);
+        assert_eq!((usual.from.as_deref(), usual.to.as_deref()), (Some("Ver 1.2.421"), Some("Ver 1.2.422")));
+        assert_eq!((usual.immediate, usual.folder), (false, failed::Folder::Unchanged));
+        assert_eq!(said(&usual), expected("일반 패치", "변경 없음"));
+        // The run takes up the patch that a run before it left the folder partly new with,
+        // the usual way being chosen.
+        let resumed = failure(false, true, true);
+        assert_eq!((resumed.from.as_deref(), resumed.to.as_deref()), (Some("Ver 1.2.421"), Some("Ver 1.2.422")));
+        assert_eq!((resumed.immediate, resumed.folder), (true, failed::Folder::PartlyNew));
+        assert_eq!(said(&resumed), expected("즉시 패치", "일부 반영"));
+        // The immediate way in a folder that was whole: it marked the folder, and placed
+        // nothing before it failed.
+        let marked = failure(true, false, true);
+        assert_eq!((marked.immediate, marked.folder), (true, failed::Folder::Unchanged));
+        assert_eq!(said(&marked), expected("즉시 패치", "변경 없음"));
+    }
+
     #[test]
     fn a_patch_is_fetched_over_https_and_nothing_else_except_by_a_build_for_trying_the_app_out() {
         let given_out = false;
@@ -1195,5 +1861,249 @@ mod tests {
             assert!(fetched_safely(&client.patch_url(1207, 1208), given_out));
             assert!(fetched_safely(&client.minor_patch_url(1208, 1, 2), given_out));
         }
+    }
+
+    /// The screen of a run of the patch to 1.2.422, which has said nothing yet.
+    fn a_run(now: Instant) -> Screen {
+        let mut screen = Screen::new(now);
+        screen.patch = "00421to00422.patch".to_owned();
+        screen
+    }
+
+    /// Tells `screen` of `events` at `now` as the reporter does: the line is brought up to
+    /// date after each event, but after one that waits for the next. Hands back what the
+    /// screen is told then.
+    fn told(screen: &mut Screen, events: impl IntoIterator<Item = Event>, now: Instant) -> Progress {
+        for event in events {
+            if screen.hear(&event, false) != Due::Later {
+                screen.show(now);
+            }
+        }
+        screen.snapshot()
+    }
+
+    /// The activity line, and the figures of the file it names.
+    fn line(progress: &Progress) -> (&str, Option<Figures>) {
+        (progress.activity.as_str(), progress.file)
+    }
+
+    fn of(done: u64, total: u64) -> Option<Figures> {
+        Some(Figures { done, total })
+    }
+
+    fn named(name: &str) -> Event {
+        Event::File(name.to_owned())
+    }
+
+    fn at(done: u64, total: u64) -> Event {
+        Event::FileProgress { done, total }
+    }
+
+    fn step(done: u64, total: u64) -> Event {
+        Event::Progress { done, total }
+    }
+
+    /// The patch file is the file of the download and of its check, and how far it has got is
+    /// how far the step has: from the moment its length is known.
+    #[test]
+    fn the_patch_file_has_the_figures_of_its_download_and_of_its_check() {
+        let now = Instant::now();
+        let mut screen = a_run(now);
+        assert_eq!(line(&screen.snapshot()), ("", None));
+        let downloading = "다운로드 중: 00421to00422.patch";
+        let shown = told(&mut screen, [Event::Stage(Stage::Download), step(0, 0)], now);
+        assert_eq!(line(&shown), (downloading, None));
+        let shown = told(&mut screen, [step(515_396_075, 1_288_490_189)], now);
+        assert_eq!(line(&shown), (downloading, of(515_396_075, 1_288_490_189)));
+        assert_eq!((shown.done, shown.total), (515_396_075, 1_288_490_189));
+        let shown = told(&mut screen, [step(1_288_490_189, 1_288_490_189)], now);
+        assert_eq!(line(&shown), (downloading, of(1_288_490_189, 1_288_490_189)));
+
+        let checking = "검사 중: 00421to00422.patch";
+        let shown = told(&mut screen, [Event::Stage(Stage::VerifyPatch)], now);
+        assert_eq!(line(&shown), (checking, None));
+        let shown = told(&mut screen, [step(0, 1_288_490_189), step(644_245_094, 1_288_490_189)], now);
+        assert_eq!(line(&shown), (checking, of(644_245_094, 1_288_490_189)));
+    }
+
+    /// A download that finds the patch file here whole is shown as the check of the file, which
+    /// has not begun: the figures of the download are not its own. A file that turns out not
+    /// to be the server's any more is fetched after all, and shown as the download it is.
+    #[test]
+    fn a_patch_file_that_is_here_whole_has_no_figures_before_its_check_begins() {
+        let now = Instant::now();
+        let mut screen = a_run(now);
+        assert_eq!(screen.hear(&Event::Stage(Stage::Download), true), Due::Now);
+        screen.show(now);
+        let shown = told(&mut screen, [step(1_288_490_189, 1_288_490_189)], now);
+        assert_eq!(shown.step, Some(Step::VerifyPatch));
+        assert_eq!(line(&shown), ("검사 중: 00421to00422.patch", None));
+        let shown = told(&mut screen, [Event::Stage(Stage::VerifyPatch), step(0, 1_288_490_189)], now);
+        assert_eq!(line(&shown), ("검사 중: 00421to00422.patch", of(0, 1_288_490_189)));
+
+        let mut screen = a_run(now);
+        screen.hear(&Event::Stage(Stage::Download), true);
+        screen.show(now);
+        assert_eq!(screen.hear(&step(0, 1_288_490_189), false), Due::Now);
+        screen.show(now);
+        let shown = told(&mut screen, [step(4_096, 1_288_490_189)], now);
+        assert_eq!(shown.step, Some(Step::Download));
+        assert_eq!(line(&shown), ("다운로드 중: 00421to00422.patch", of(4_096, 1_288_490_189)));
+    }
+
+    /// In the steps that build new files, one at a time, each file has its own figures from
+    /// none to its length. The line does not name a file before its first figure has come.
+    #[test]
+    fn each_new_file_has_its_own_figures_while_it_is_built() {
+        let now = Instant::now();
+        let later = now + NAME_HOLD;
+        for (stage, word) in [(Stage::Trial, "확인 중"), (Stage::Rebuild, "생성 중")] {
+            let mut screen = a_run(now);
+            // No file is named yet.
+            let shown = told(&mut screen, [Event::Stage(stage), step(0, 3_000)], now);
+            assert_eq!(line(&shown), ("", None), "{stage:?}");
+            assert_eq!(screen.hear(&named("Map001.wz"), false), Due::Later, "{stage:?}");
+            let first = format!("{word}: Map001.wz");
+            let shown = told(&mut screen, [at(0, 2_000)], now);
+            assert_eq!(line(&shown), (first.as_str(), of(0, 2_000)), "{stage:?}");
+            let shown = told(&mut screen, [at(1_500, 2_000), step(1_500, 3_000)], now);
+            assert_eq!(line(&shown), (first.as_str(), of(1_500, 2_000)), "{stage:?}");
+            // Its figures are its own, not the step's.
+            assert_eq!((shown.done, shown.total), (1_500, 3_000), "{stage:?}");
+            let next = [at(2_000, 2_000), step(2_000, 3_000), named("Map002.wz"), at(0, 1_000), at(250, 1_000)];
+            let shown = told(&mut screen, next, later);
+            assert_eq!(line(&shown), (format!("{word}: Map002.wz").as_str(), of(250, 1_000)), "{stage:?}");
+        }
+    }
+
+    /// A file an earlier run built is found built, and checked: it is whole. So is one of no
+    /// length.
+    #[test]
+    fn a_file_found_built_is_shown_whole() {
+        let now = Instant::now();
+        let mut screen = a_run(now);
+        let found = Event::Kept { name: "Base.wz".to_owned(), bytes: 4_096 };
+        let shown = told(&mut screen, [Event::Stage(Stage::Rebuild), step(0, 10_000), found, step(4_096, 10_000)], now);
+        assert_eq!(line(&shown), ("검사 중: Base.wz", of(4_096, 4_096)));
+        assert_eq!(shown.worked, 0);
+        let empty = Event::Kept { name: "Empty.wz".to_owned(), bytes: 0 };
+        let shown = told(&mut screen, [empty], now + NAME_HOLD);
+        assert_eq!(line(&shown), ("검사 중: Empty.wz", of(0, 0)));
+        // And the build goes on with the first file it makes.
+        let making = [named("Map001.wz"), at(0, 5_904), at(1_000, 5_904), step(5_096, 10_000)];
+        let shown = told(&mut screen, making, now + NAME_HOLD * 2);
+        assert_eq!(line(&shown), ("생성 중: Map001.wz", of(1_000, 5_904)));
+    }
+
+    /// While the line holds a name the engine has gone on from, that file is finished: its
+    /// figures are its length, never those of a file the line does not name. Once it has been
+    /// held long enough, the line goes to the file at work, with that file's figures.
+    #[test]
+    fn a_name_the_line_holds_has_its_file_finished_and_not_the_figures_of_the_next() {
+        let now = Instant::now();
+        let mut screen = a_run(now);
+        let begun = [Event::Stage(Stage::Rebuild), named("Map001.wz"), at(0, 2_000), at(500, 2_000)];
+        let shown = told(&mut screen, begun, now);
+        assert_eq!(line(&shown), ("생성 중: Map001.wz", of(500, 2_000)));
+        // The rest of it was never shown: the screen is told at a pace of its own.
+        for event in [at(2_000, 2_000), named("Map002.wz"), at(0, 1_000), at(300, 1_000)] {
+            screen.hear(&event, false);
+        }
+        screen.show(now + Duration::from_millis(80));
+        assert_eq!(line(&screen.snapshot()), ("생성 중: Map001.wz", of(2_000, 2_000)));
+        // And on to a third file, the line still holding the first.
+        let third = [at(1_000, 1_000), named("Map003.wz"), at(0, 4_000), at(100, 4_000)];
+        let shown = told(&mut screen, third, now + Duration::from_millis(160));
+        assert_eq!(line(&shown), ("생성 중: Map001.wz", of(2_000, 2_000)));
+        let shown = told(&mut screen, [at(200, 4_000)], now + NAME_HOLD);
+        assert_eq!(line(&shown), ("생성 중: Map003.wz", of(200, 4_000)));
+    }
+
+    /// Another step takes the name off the line and its figures with it, held or not. The
+    /// game's files are checked many at once, and new files are put in place whole: there,
+    /// a file named has no figures.
+    #[test]
+    fn a_new_step_takes_the_name_and_its_figures_away_together() {
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(80);
+        let begun = [Event::Stage(Stage::Rebuild), named("Map001.wz"), at(500, 2_000)];
+        let mut screen = a_run(now);
+        let shown = told(&mut screen, begun.clone(), now);
+        assert_eq!(line(&shown), ("생성 중: Map001.wz", of(500, 2_000)));
+        let shown = told(&mut screen, [at(2_000, 2_000), step(2_000, 2_000), Event::Stage(Stage::Apply)], soon);
+        assert_eq!((shown.step, line(&shown)), (Some(Step::Apply), ("", None)));
+        let shown = told(&mut screen, [named("Map001.wz")], soon);
+        assert_eq!(line(&shown), ("반영 중: Map001.wz", None));
+        let shown = told(&mut screen, [Event::Placed { name: "Map001.wz".to_owned() }], soon);
+        assert_eq!(line(&shown), ("반영 중: Map001.wz", None));
+
+        // The line still holds a file the engine has gone on from as the step changes.
+        let mut screen = a_run(now);
+        told(&mut screen, begun, now);
+        let shown = told(&mut screen, [at(2_000, 2_000), named("Map002.wz"), at(0, 1_000)], soon);
+        assert_eq!(line(&shown), ("생성 중: Map001.wz", of(2_000, 2_000)));
+        let shown = told(&mut screen, [Event::Stage(Stage::Apply)], soon);
+        assert_eq!((shown.step, line(&shown)), (Some(Step::Apply), ("", None)));
+
+        // A game file named in the check of the game files is told in turn, with no figures.
+        let mut screen = a_run(now);
+        assert_eq!(screen.hear(&Event::Stage(Stage::VerifyInstall), false), Due::Now);
+        screen.show(now);
+        assert_eq!(screen.hear(&named("Base.wz"), false), Due::InTurn);
+        screen.show(now);
+        let shown = told(&mut screen, [step(4_096, 1_000_000)], now);
+        assert_eq!(line(&shown), ("검사 중: Base.wz", None));
+        let shown = told(&mut screen, [Event::Stage(Stage::Trial)], now);
+        assert_eq!(line(&shown), ("", None));
+    }
+
+    /// The immediate way puts the files of a round in place once they are built, under their
+    /// names: each is whole as it goes in, at the length the patch gives it.
+    #[test]
+    fn a_file_put_in_place_ahead_of_the_others_is_shown_whole() {
+        let now = Instant::now();
+        let new = |name: &str, len| Entry { name: name.to_owned(), action: Action::Create { len, crc: 0 } };
+        let plan = Plan {
+            layout: mfp_engine::plan::Layout::Table,
+            originals: Default::default(),
+            entries: vec![new("Map001.wz", 2_000), new("Map002.wz", 1_000)],
+            contents_len: 0,
+            reach: Default::default(),
+        };
+        let mut screen = a_run(now);
+        let built = [
+            Event::Plan(Arc::new(plan)),
+            Event::Stage(Stage::Rebuild),
+            named("Map001.wz"),
+            at(0, 2_000),
+            at(2_000, 2_000),
+            named("Map002.wz"),
+            at(0, 1_000),
+            at(1_000, 1_000),
+        ];
+        let shown = told(&mut screen, built, now);
+        assert_eq!(line(&shown), ("생성 중: Map001.wz", of(2_000, 2_000)));
+        assert_eq!(screen.hear(&named("Map001.wz"), false), Due::Later);
+        let placed = |name: &str| Event::Placed { name: name.to_owned() };
+        let shown = told(&mut screen, [placed("Map001.wz")], now + NAME_HOLD);
+        assert_eq!(line(&shown), ("생성 중: Map001.wz", of(2_000, 2_000)));
+        let shown = told(&mut screen, [named("Map002.wz"), placed("Map002.wz")], now + NAME_HOLD * 2);
+        assert_eq!(line(&shown), ("생성 중: Map002.wz", of(1_000, 1_000)));
+    }
+
+    /// A run that is paused or fails says where it came to with the file it was on at that
+    /// moment, held on the line or not, and its figures. Once the run has ended no file is
+    /// being worked on; see [`Flow::end`].
+    #[test]
+    fn a_run_cut_short_says_the_file_it_was_on_with_its_figures() {
+        let now = Instant::now();
+        let mut screen = a_run(now);
+        let shown = told(&mut screen, [Event::Stage(Stage::Rebuild), named("Map001.wz"), at(500, 2_000)], now);
+        assert_eq!(line(&shown), ("생성 중: Map001.wz", of(500, 2_000)));
+        for event in [at(2_000, 2_000), named("Map002.wz"), at(0, 1_000), at(300, 1_000)] {
+            screen.hear(&event, false);
+        }
+        screen.settle();
+        assert_eq!(line(&screen.snapshot()), ("생성 중: Map002.wz", of(300, 1_000)));
     }
 }

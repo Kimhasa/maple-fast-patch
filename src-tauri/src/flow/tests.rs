@@ -4,7 +4,7 @@
 use super::*;
 use crate::made::{
     GIVEN, GIVEN_ANOTHER, GIVEN_BEFORE, GIVEN_OTHER, GIVEN_WRONG, errored, game_at, game_open, half_patched,
-    journal_unreadable, no_game_at, no_install, patch_to, resumable, up_to_date,
+    journal_unreadable, no_game_at, no_install, patch_to, resumable, room_for_immediate_only, up_to_date,
 };
 
 fn ended(answer: Availability, end: CheckEnd) -> Checked {
@@ -60,6 +60,7 @@ fn says(step: Step, percent: f64, activity: &str) -> Progress {
         total: 10,
         worked: 5,
         activity: activity.to_owned(),
+        file: None,
     }
 }
 
@@ -68,7 +69,7 @@ fn failed(message: &str) -> RunEnd {
 }
 
 fn refused(message: &str) -> RunEnd {
-    RunEnd::Refused { message: message.to_owned(), details: Vec::new() }
+    RunEnd::Refused { message: message.to_owned(), details: Vec::new(), short_of_room: false }
 }
 
 // The pace of the looks and the checks.
@@ -383,6 +384,47 @@ fn a_pause_stops_the_run_and_leaves_what_it_was_working_on_on_the_screen() {
     assert_eq!(flow.phase, Phase::Paused);
 }
 
+/// How far the file on the line has got is part of the run while it is at work, stopping
+/// included, and goes with its end: paused, failed or done, no file is being worked on.
+#[test]
+fn a_run_has_the_figures_of_its_file_only_while_it_is_at_work() {
+    let start = Instant::now();
+    let building = Progress {
+        file: Some(Figures { done: 1_500, total: 2_000 }),
+        ..says(Step::Rebuild, 61.5, "생성 중: Map001.wz")
+    };
+    let file = |flow: &Flow| flow.run.as_ref().map(|run| run.file);
+    for (end, phase) in [
+        (RunEnd::Stopped, Phase::Paused),
+        (failed("새 게임 파일 검사에 실패했습니다."), Phase::Failed),
+        (RunEnd::Done { seconds: 95, files: 718 }, Phase::Done),
+    ] {
+        let mut flow = with_a_patch(start);
+        begin(&mut flow, None, start).unwrap();
+        assert_eq!(file(&flow), Some(None), "{phase:?}");
+        let told = flow.hear(building.clone(), start + seconds(30)).expect("a run at work");
+        assert_eq!(told.file, building.file, "{phase:?}");
+        assert_eq!(file(&flow), Some(building.file), "{phase:?}");
+        if phase == Phase::Paused {
+            assert!(flow.stop(false));
+            let stopping = Progress { file: Some(Figures { done: 1_800, total: 2_000 }), ..building.clone() };
+            flow.hear(stopping, start + seconds(31));
+            assert_eq!(file(&flow), Some(Some(Figures { done: 1_800, total: 2_000 })));
+        }
+        flow.end(end, start + seconds(32));
+        assert_eq!(flow.phase, phase);
+        assert_eq!(file(&flow), Some(None), "{phase:?}");
+    }
+    // The next run of the patch begins without one.
+    let mut flow = with_a_patch(start);
+    begin(&mut flow, None, start).unwrap();
+    flow.hear(building.clone(), start);
+    flow.stop(false);
+    flow.end(RunEnd::Stopped, start);
+    begin(&mut flow, None, start).unwrap();
+    assert_eq!(file(&flow), Some(None));
+}
+
 /// What closing the window does, for every way the app and its run can stand.
 #[test]
 fn closing_the_window_asks_about_a_run_at_work_and_only_once() {
@@ -606,7 +648,7 @@ fn a_run_that_never_got_going_returns_to_the_ready_screen() {
     // there is to say of it.
     for (end, title) in [
         (failed("파일 처리 중 오류가 발생했습니다."), "패치에 실패했습니다."),
-        (refused("이미 패치가 진행 중입니다."), "이미 패치가 진행 중입니다."),
+        (refused("패치가 진행 중입니다."), "패치가 진행 중입니다."),
     ] {
         let mut flow = with_a_patch(start);
         begin(&mut flow, None, start).unwrap();
@@ -646,14 +688,113 @@ fn a_failure_is_said_once_each_with_what_went_wrong_under_its_headline() {
     // Tried again and turned down: what is in the way is the headline, the figures under it.
     begin(&mut flow, None, start).unwrap();
     flow.hear(says(Step::VerifyInstall, 50.0, "검사 중: Map001.wz"), start);
-    let no_room = "디스크 공간이 부족합니다.\nC: 여유 공간을 34.6 GB 이상 확보해 주세요. (현재 15.8 GB)";
+    let no_room = "디스크 공간이 부족합니다.\nC: 드라이브의 여유 공간을 34.6GB 이상 확보해 주세요(현재 15.8GB).";
     flow.end(refused(no_room), start);
     assert_eq!(flow.phase, Phase::Failed);
     let run = flow.run.as_ref().unwrap();
     let second = run.failure.as_ref().unwrap();
     assert!(run.refused);
     assert_eq!((second.id, second.title.as_str()), (2, "디스크 공간이 부족합니다."));
-    assert_eq!(second.message.as_deref(), Some("C: 여유 공간을 34.6 GB 이상 확보해 주세요. (현재 15.8 GB)"));
+    assert_eq!(second.message.as_deref(), Some("C: 드라이브의 여유 공간을 34.6GB 이상 확보해 주세요(현재 15.8GB)."));
+}
+
+/// A run that went the usual way and was turned down for room alone is on the screen as
+/// that, and what it says is what any run turned down for room says. No other end is, and
+/// the run that is begun from there is a new one.
+#[test]
+fn a_run_turned_down_for_room_alone_is_on_the_screen_as_that_until_it_is_tried_again() {
+    let start = Instant::now();
+    let no_room = "디스크 공간이 부족합니다.\nC: 드라이브의 여유 공간을 34.6GB 이상 확보해 주세요(현재 15.8GB).";
+    let room_alone = RunEnd::Refused { message: no_room.to_owned(), details: Vec::new(), short_of_room: true };
+    let ends = [
+        (room_alone, true),
+        (refused(no_room), false),
+        (refused("메이플스토리를 종료한 후 실행해 주세요."), false),
+        (failed("파일 처리 중 오류가 발생했습니다."), false),
+        (RunEnd::Stopped, false),
+    ];
+    for (end, short) in ends {
+        let mut flow = with_a_patch(start);
+        begin(&mut flow, None, start).unwrap();
+        flow.hear(says(Step::VerifyPatch, 30.0, ""), start);
+        flow.end(end.clone(), start);
+        assert!(flow.phase.halted(), "{end:?}");
+        let run = flow.run.as_ref().expect("the run on the screen");
+        assert_eq!(run.short_of_room, short, "{end:?}");
+        if short {
+            let failure = run.failure.as_ref().expect("what its dialog says");
+            assert_eq!(failure.title, "디스크 공간이 부족합니다.");
+            assert_eq!(
+                failure.message.as_deref(),
+                Some("C: 드라이브의 여유 공간을 34.6GB 이상 확보해 주세요(현재 15.8GB).")
+            );
+        }
+        begin(&mut flow, None, start).unwrap();
+        assert!(!flow.run.as_ref().expect("the run begun").short_of_room, "{end:?}");
+    }
+}
+
+/// Whether the immediate way is offered for a run that was turned down for room alone is
+/// decided once, by the look made once it had ended. From then on the offer lapses where a
+/// look or an answer no longer holds it, and it does not come back for that run: a screen
+/// that offers to try again is never turned into one that offers the other way. A run that is
+/// begun from there is a new one, and is offered the way anew.
+#[test]
+fn the_immediate_way_is_offered_once_as_a_run_ends_and_lapses_for_good() {
+    let start = Instant::now();
+    let no_room = "디스크 공간이 부족합니다.\nC: 드라이브의 여유 공간을 34.6GB 이상 확보해 주세요(현재 15.8GB).";
+    let room_alone = || RunEnd::Refused { message: no_room.to_owned(), details: Vec::new(), short_of_room: true };
+    let fits = || room_for_immediate_only(game_at(r"C:\Games\Maple"));
+    let fits_not = || Status { immediate_fits: None, ..fits() };
+    let offered = |flow: &Flow| flow.run.as_ref().expect("the run on the screen").offered;
+    // Begins a run of the patch at `address`, or of the one the screen offers, on a look that
+    // does not know yet what it needs; ends it as one turned down for room alone, and takes
+    // in the look made once it had ended.
+    let turned_down = |flow: &mut Flow, address: Option<&str>, looked: Status| {
+        flow.take_look(game_at(r"C:\Games\Maple"), start);
+        begin(flow, address, start).unwrap();
+        flow.hear(says(Step::VerifyPatch, 30.0, ""), start);
+        flow.end(room_alone(), start);
+        flow.take_look(looked, start);
+        flow.decide_offer();
+    };
+
+    // Offered, then a look that does not hold it, then one that does again.
+    let mut flow = with_a_patch(start);
+    turned_down(&mut flow, None, fits());
+    assert!(offered(&flow));
+    flow.take_look(fits(), start);
+    assert!(offered(&flow));
+    flow.take_look(fits_not(), start);
+    assert!(!offered(&flow));
+    flow.take_look(fits(), start);
+    assert!(!offered(&flow));
+
+    // Not offered as it ended: no look offers it later.
+    let mut flow = with_a_patch(start);
+    turned_down(&mut flow, None, fits_not());
+    assert!(!offered(&flow));
+    flow.take_look(fits(), start);
+    assert!(!offered(&flow));
+
+    // A check that found no patch leaves none to begin, and one that finds the patch again
+    // does not bring the offer back.
+    let mut flow = with_a_patch(start);
+    turned_down(&mut flow, None, fits());
+    take(&mut flow, 0, ended(Availability::nothing(), CheckEnd::Answered), start);
+    assert!(!offered(&flow));
+    take(&mut flow, 0, ended(patch_to("1.2.422"), CheckEnd::Answered), start);
+    flow.take_look(fits(), start);
+    assert!(!offered(&flow));
+
+    // Tried again the usual way and turned down for room again: offered anew.
+    turned_down(&mut flow, None, fits());
+    assert!(offered(&flow));
+
+    // A run of a patch at an address the user gave: the look measures another.
+    let mut flow = with_a_patch(start);
+    turned_down(&mut flow, Some(GIVEN), fits());
+    assert!(!offered(&flow));
 }
 
 #[test]
@@ -763,12 +904,12 @@ fn a_wrong_patch_that_is_refused_returns_to_the_ready_screen_of_the_half_patched
     begin(&mut flow, Some(wrong), start).unwrap();
     // It got as far as the check of the patch file before the engine turned it down.
     flow.hear(says(Step::VerifyPatch, 4.0, "검사 중: 00420to00422.patch"), start);
-    flow.end(refused("진행 중인 패치와 다른 패치 파일입니다."), start);
+    flow.end(refused("이전 패치와 다른 파일입니다."), start);
 
     assert_eq!(flow.phase, Phase::Ready);
     assert_eq!(flow.source, None);
     let failure = flow.run.as_ref().and_then(|run| run.failure.as_ref()).unwrap();
-    assert_eq!((failure.title.as_str(), failure.message.as_deref()), ("진행 중인 패치와 다른 패치 파일입니다.", None));
+    assert_eq!((failure.title.as_str(), failure.message.as_deref()), ("이전 패치와 다른 파일입니다.", None));
     // The patch to finish is still the one that is offered, and may still start by itself.
     let facts = flow.facts(&World { auto_patch: true, ..world(start) });
     assert_eq!(facts.resume_address(), None);
@@ -1017,7 +1158,7 @@ fn a_patch_does_not_wait_for_what_the_screen_is_saying_of_another() {
     take(&mut flow, 0, ended(patch_to("1.2.421"), CheckEnd::Answered), start);
     begin(&mut flow, Some(GIVEN_WRONG), start).unwrap();
     flow.hear(says(Step::VerifyPatch, 4.0, "검사 중: 00420to00425.patch"), start);
-    flow.end(refused("진행 중인 패치와 다른 패치 파일입니다."), start);
+    flow.end(refused("이전 패치와 다른 파일입니다."), start);
     assert!(flow.run.as_ref().is_some_and(|run| run.failure.is_some()));
     assert_eq!(decide(&flow.facts(&World { auto_patch: true, ..world(start) })), Decision::StartPatch);
 }

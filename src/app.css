@@ -42,6 +42,10 @@ body {
   --green: #71ab29;
   --bad: #ff6b5e;
   --closed: #ffb238;
+  /* What fills the bars of a patch: the blue of the patch bars of Nexon's programs, flat across
+     and darker towards the foot. Its first and last colours are those of the top and bottom rows
+     of pixels themselves. */
+  --patch: linear-gradient(#538de1 0.5px, #4c88dc, #4784db, #427ed8, #3f7cd7, #3a78d6, #3675d6 calc(100% - 0.5px));
   display: flex;
   flex-direction: column;
   height: 100vh;
@@ -195,8 +199,8 @@ button:disabled {
   width: 12px;
   height: 12px;
 }
-/* A run that is going on while another page is open: the line of its own page, in small.
-   What fills it is drawn by that line's rule. */
+/* A run that is going on while another page is open: how far it is, in a line in small. What
+   fills it is drawn by the rule of the bars of a patch. */
 .nav .going {
   position: absolute;
   inset: auto 22px 5px;
@@ -242,11 +246,19 @@ h1 {
 .ver b.closed {
   color: var(--closed);
 }
-/* When the server was last asked, after the newest version; when a maintenance is to end. */
+/* When the server was last asked, after the newest version; when a maintenance is to begin
+   or to end. */
 .ver .at {
   margin-left: 14px;
   font-size: 14px;
   color: var(--dim);
+}
+/* The notice of a maintenance, at the end of the line that says it: a small button of the
+   rows' kind, low enough that the line keeps its height and the nine lines of the ready
+   screen still fit under it in the smallest window. */
+.ver .mini {
+  height: 24px;
+  vertical-align: middle;
 }
 /* The lines of the ready screen stand at the foot of the page, under the title. In a window
    made wide they grow no longer than the page does, so that a value stays within reach of
@@ -425,17 +437,61 @@ h1 {
   text-overflow: ellipsis;
 }
 
+/* The run on a client's page stands at its foot: what it is working on, and under that how far
+   the file it names has got and how far the whole run is, a bar each. What a bar measures and
+   its figure stand before it; the bars begin at one edge and run to the page's right edge. A
+   step that counts no file's own bytes has the bar of the whole run alone. */
+.bars {
+  margin-top: auto;
+}
+.bars .activity {
+  margin: 0 0 10px;
+}
+.bar {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  font-size: 15px;
+}
+.bar + .bar {
+  margin-top: 6px;
+}
+.bar > span {
+  flex: none;
+  width: 40px;
+  color: var(--label);
+}
+.bar > b {
+  flex: none;
+  width: 46px;
+  font-weight: 400;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.bar > i {
+  flex: 1;
+  height: 15px;
+  margin-left: 12px;
+  background: var(--track);
+}
+
 .line {
   flex: none;
   height: 6px;
   background: var(--track);
 }
 .line i,
-.nav .going b {
+.nav .going b,
+.bar i b {
   display: block;
   height: 100%;
   background: var(--lime);
   transition: width 0.2s linear;
+}
+.line.patch i,
+.nav .going b,
+.bar i b {
+  background: var(--patch);
 }
 
 .foot {
@@ -530,6 +586,11 @@ h1 {
   background: var(--green);
   color: #fff;
 }
+/* While a dialog is over the page, its answers are the only lit ones. */
+.foot[inert] .act.go {
+  background: var(--block);
+  color: inherit;
+}
 /* Buttons answer the pointer: lighter under it, darker while pressed. */
 .mini,
 .act,
@@ -538,12 +599,12 @@ h1 {
 }
 .mini:hover:not(:disabled),
 .act:hover:not(:disabled),
-.primary.second:hover {
+.primary.second:hover:not(:disabled) {
   background: #343434;
 }
 .mini:active:not(:disabled),
 .act:active:not(:disabled),
-.primary.second:active {
+.primary.second:active:not(:disabled) {
   background: #202020;
 }
 .act.go:hover:not(:disabled),
@@ -567,6 +628,10 @@ h1 {
 }
 .dim.whole {
   inset: 0;
+}
+/* The page of a run has no line above its footer. */
+.dim.run {
+  inset: 0 0 88px 0;
 }
 .dlg {
   width: min(520px, 100%);
@@ -598,6 +663,10 @@ h1 {
   /* A message of two sentences has each on its own line. */
   white-space: pre-line;
 }
+/* The size a sentence closes on, "(현재 15.8GB).", goes on to the next line whole. */
+.bd .whole {
+  white-space: nowrap;
+}
 .why {
   color: var(--sub);
   margin-top: 2px;
@@ -618,6 +687,11 @@ h1 {
 /* The one field a dialog has: its label above it, and room for an address on one line. */
 .dlg.wide {
   width: min(700px, 100%);
+}
+/* Three answers side by side, where a run that was turned down for room is offered the
+   immediate way: as wide as the row of them needs, and the text stays one block with it. */
+.dlg.offer {
+  width: min(620px, 100%);
 }
 .field {
   display: block;
@@ -652,6 +726,17 @@ h1 {
 }
 .primary.second {
   background: var(--block);
+}
+/* The button that copies what is said of a run that failed is called something shorter for a
+   moment once it is pressed. It keeps its width meanwhile, so that nothing beside it moves.
+   In a dialog it stands as wide as the immediate way beside it, where that is offered: the two
+   quiet answers are of one width. */
+.sz .copy {
+  min-width: 112px;
+}
+.pair .copy,
+.pair .offer {
+  min-width: 194px;
 }
 
 /* The settings: a page of their own, a tab for each group of them. Nothing is ruled off
@@ -720,10 +805,9 @@ h1 {
   font-size: 14px;
   line-height: 1.4;
 }
-/* A round switch that says which way it stands: the knob slides to the right and the track
-   turns green when it is on, and the word stands in the room the knob leaves. */
+/* A round switch that says which way it stands by itself alone, as Nexon Plug's do: the knob
+   slides to the right and turns white, and the track turns green, when it is on. No word. */
 .switch {
-  position: relative;
   flex: none;
   width: 62px;
   height: 26px;
@@ -731,23 +815,6 @@ h1 {
   border-radius: 13px;
   background: var(--block);
   transition: background-color 0.12s;
-}
-.switch::after {
-  content: "OFF";
-  position: absolute;
-  top: 0;
-  right: 9px;
-  color: var(--label);
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 26px;
-  letter-spacing: 0.5px;
-}
-.switch.on::after {
-  content: "ON";
-  right: auto;
-  left: 11px;
-  color: #fff;
 }
 .switch:focus-visible {
   outline-offset: 2px;
@@ -768,6 +835,20 @@ h1 {
 .switch.on i {
   background: #fff;
   transform: translateX(36px);
+}
+/* A setting that is a choice of more than on and off has its choices where the switch would
+   be, drawn as the way of patching is on a client's page and as high as a switch. Only the
+   choices take the click. */
+div.set {
+  cursor: default;
+}
+.set .seg {
+  margin-left: 0;
+}
+.set .seg button {
+  min-width: 52px;
+  height: 26px;
+  padding: 0 12px;
 }
 
 /* What kind of PC this is: a page of its own, a tab for each client that has a folder. The
