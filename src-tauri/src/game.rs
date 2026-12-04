@@ -135,7 +135,7 @@ fn drive_kind(drive: &str) -> u32 {
 }
 
 /// What is said when the game's launcher could not be started, whatever kept it.
-const NOT_STARTED: &str = "게임 실행기를 시작하지 못했습니다.";
+const NOT_STARTED: &str = "게임 런처를 실행하지 못했습니다.";
 
 /// Whether the game in `dir` may be started, for the client of `site`: asked at the moment
 /// it is to be started, not taken from what a look found some seconds before.
@@ -178,7 +178,7 @@ fn launch(app: &AppHandle, site: &Site) -> Result<Option<Started>, String> {
             .or_else(|_| app.opener().open_url(site.client.game_page, None::<&str>))
             .map(|()| None)
             .map_err(|_| "게임 실행 페이지를 열 수 없습니다.".to_owned()),
-        Start::Nothing => Err("게임 실행기를 찾을 수 없습니다.".to_owned()),
+        Start::Nothing => Err("게임 런처를 찾을 수 없습니다.".to_owned()),
         Start::Unchecked => {
             site.log("not starting the game with administrator rights: the folder has no launcher to check");
             Err(NOT_STARTED.to_owned())
@@ -522,7 +522,7 @@ mod tests {
         let why = refused(&dir);
         assert!(matches!(why, Some(Unvouched::NotSigned | Unvouched::CheckFailed(_))), "{why:?}");
         // What the user is told is the one sentence, whatever kept the launcher from starting.
-        assert_eq!(start_launcher(&site, &dir, true).err(), Some("게임 실행기를 시작하지 못했습니다.".to_owned()));
+        assert_eq!(start_launcher(&site, &dir, true).err(), Some("게임 런처를 실행하지 못했습니다.".to_owned()));
 
         // Somebody has it open for writing and could change it after the check.
         let writer = std::fs::OpenOptions::new().write(true).open(&launcher).unwrap();

@@ -55,7 +55,8 @@ pub(crate) fn sentence(game: &str, problem: &Problem) -> String {
         Problem::SpaceUnknown { .. } => "디스크 여유 공간을 확인할 수 없습니다.".to_owned(),
         Problem::NotEnoughSpace { volume, needed, available } => {
             let (needed, available) = need_and_free(*needed, *available);
-            format!("디스크 공간이 부족합니다.\n{volume} 여유 공간을 {needed} 이상 확보해 주세요. (현재 {available})")
+            let drive = drive_named(volume);
+            format!("디스크 공간이 부족합니다.\n{drive}여유 공간을 {needed} 이상 확보해 주세요(현재 {available}).")
         }
         Problem::NotWritable { .. } => "설치 경로에 파일을 쓸 수 없습니다.".to_owned(),
         // Which of the game's programs are open is in the log. Few know them by name, and
@@ -63,9 +64,9 @@ pub(crate) fn sentence(game: &str, problem: &Problem) -> String {
         Problem::GameRunning { .. } => quit_first(game),
         Problem::FilesLocked { .. } => "다른 프로그램이 게임 파일을 사용 중입니다.".to_owned(),
         Problem::OutsideInstall { dir } => {
-            format!("설치 경로 밖으로 연결된 폴더가 있습니다. ({})", dir.display())
+            format!("설치 경로 밖으로 연결된 폴더가 있습니다.\n{}", dir.display())
         }
-        Problem::AlreadyRunning => "이미 패치가 진행 중입니다.".to_owned(),
+        Problem::AlreadyRunning => RUN_AT_WORK.to_owned(),
         Problem::LeftoverWork { .. } => "이전 패치가 완료되지 않았습니다.".to_owned(),
         // What could not be read of the record is in the log. Nothing this app does puts
         // such a folder right, and the second line says what does.
@@ -76,6 +77,17 @@ pub(crate) fn sentence(game: &str, problem: &Problem) -> String {
         Problem::ImmediateNeedsNtfs { .. } => "즉시 패치는 NTFS 드라이브에서만 사용할 수 있습니다.".to_owned(),
     }
 }
+
+/// The drive `volume` is, as a sentence names the drive whose space it is about: `C: 드라이브의 `.
+/// Nothing for a volume without a drive letter, such as a folder shared by another computer,
+/// and for one that is not known: the sentence then speaks of the space alone.
+fn drive_named(volume: &str) -> String {
+    drive_letter(Path::new(volume)).map(|letter| format!("{letter} 드라이브의 ")).unwrap_or_default()
+}
+
+/// What is said to whoever asks for a run, for the folder to be changed, or for what a run left
+/// in it to be removed, while a run is at work there.
+pub(crate) const RUN_AT_WORK: &str = "패치가 진행 중입니다.";
 
 /// What is said of a folder that is not the install folder of the game called `game`: one
 /// without that game's program in it, which the other client's folder is as well.
@@ -118,8 +130,7 @@ fn about(seconds: f64) -> String {
 pub(crate) fn asks_to_check_files(seconds: Option<f64>) -> String {
     let asks = "게임 파일을 검사하시겠습니까?";
     match seconds.map(about) {
-        Some(about) if about.ends_with('분') => format!("{asks}\n{about}이 걸립니다."),
-        Some(about) => format!("{asks}\n{about}가 걸립니다."),
+        Some(about) => format!("{asks}\n소요 시간: {about}"),
         None => asks.to_owned(),
     }
 }
@@ -145,7 +156,7 @@ pub(crate) fn describe_error(game: &str, err: &Error) -> (String, Vec<String>) {
         // Which two patch files they are is in the log. Only the one that began in a folder
         // can finish it.
         Error::PinnedToOtherPatch { .. } => {
-            (OTHER_PATCH.to_owned(), vec!["같은 패치 파일이 없으면 게임을 다시 설치해 주세요.".to_owned()])
+            (OTHER_PATCH.to_owned(), vec!["이전 패치 파일이 없으면 게임을 다시 설치해 주세요.".to_owned()])
         }
         Error::NotPublished => ("패치 파일이 아직 등록되지 않았습니다.".to_owned(), Vec::new()),
         // The system's own wording of a network error helps nobody on screen; it is in the log.
@@ -155,8 +166,11 @@ pub(crate) fn describe_error(game: &str, err: &Error) -> (String, Vec<String>) {
         // of the way they can look at.
         Error::Download { status, detail } => {
             let servers = status.is_some() || detail == WENT_SILENT;
-            let where_to_look =
-                if servers { "서버 응답 오류" } else { "네트워크 연결 상태를 확인해 주세요." };
+            let where_to_look = if servers {
+                "서버 응답에 오류가 발생했습니다."
+            } else {
+                "네트워크 연결 상태를 확인해 주세요."
+            };
             ("패치 파일을 다운로드할 수 없습니다.".to_owned(), vec![where_to_look.to_owned()])
         }
         Error::NotAPatchFile => (format!("{game} 패치 파일이 아닙니다."), Vec::new()),
@@ -168,14 +182,24 @@ pub(crate) fn describe_error(game: &str, err: &Error) -> (String, Vec<String>) {
         Error::CorruptPatch(_) => ("패치 파일 검사에 실패했습니다.".to_owned(), Vec::new()),
         Error::NewFileMismatch(name) => ("새 게임 파일 검사에 실패했습니다.".to_owned(), vec![name.clone()]),
         Error::UnsafePath(name) => ("패치 파일에 잘못된 경로가 있습니다.".to_owned(), vec![name.clone()]),
-        // Only the system's own reason; which step and file it was is in the log.
-        Error::Io { source, .. } => ("파일 처리 중 오류가 발생했습니다.".to_owned(), vec![source.to_string()]),
-        Error::Stopped => ("패치가 일시정지되었습니다.".to_owned(), Vec::new()),
+        // Only the number the system gave the error, where it gave one. Its own wording of it,
+        // and which step and file it was, are in the log.
+        Error::Io { source, .. } => (
+            "파일 처리 중 오류가 발생했습니다.".to_owned(),
+            source.raw_os_error().map(error_number).into_iter().collect(),
+        ),
+        Error::Stopped => ("패치를 일시 정지했습니다.".to_owned(), Vec::new()),
     }
 }
 
+/// The number the system gave an error, as a line under the sentence that says what failed:
+/// `오류 5`.
+fn error_number(code: i32) -> String {
+    format!("오류 {code}")
+}
+
 /// What is said of a patch file that is not the one a folder was left partly new by.
-const OTHER_PATCH: &str = "진행 중인 패치와 다른 패치 파일입니다.";
+const OTHER_PATCH: &str = "이전 패치와 다른 파일입니다.";
 
 /// What is asked before a patch is fetched from an address the user gave that is on a
 /// server of Nexon's and not among the patch files of the game called `game`: the app
@@ -192,7 +216,7 @@ pub(crate) const PUT_BACK_FIRST: &str = "이전 패치 복구 대기";
 
 /// What the footer of the ready screen says of an app that is too old. It is said and no
 /// more: a start is turned down for nothing of the kind.
-pub(crate) const UPDATE_FIRST: &str = "최신 버전으로 업데이트해 주세요.";
+pub(crate) const UPDATE_FIRST: &str = "앱 업데이트 필요";
 
 /// What is said where a client has no install folder to do anything in: to whoever asks for
 /// something to be done there.
@@ -253,32 +277,20 @@ pub(crate) fn describe_check_error(err: &Error) -> String {
 const MB: u64 = 1 << 20;
 const GB: u64 = 1 << 30;
 
-/// A size to a tenth of a GB: `34.5 GB`.
+/// A size to a tenth of a GB: `34.5GB`, `3,722.7GB`.
 pub(crate) fn gib(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / GB as f64)
+    format!("{}GB", grouped(&format!("{:.1}", bytes as f64 / GB as f64)))
 }
 
-/// A size in whole GB, where that is as close as anyone needs it: `476 GB`.
+/// A size in whole GB, where that is as close as anyone needs it: `476GB`, `1,863GB`.
 pub(crate) fn whole_gb(bytes: u64) -> String {
-    format!("{} GB", (bytes as f64 / GB as f64).round())
+    format!("{}GB", grouped(&(bytes as f64 / GB as f64).round().to_string()))
 }
 
-/// What a drive has to have free and what it has, each to a tenth of a GB: the first
-/// rounded up and the second down, so that a drive a few megabytes short does not read as
-/// having exactly what is asked of it.
-fn need_and_free(needed: u64, available: u64) -> (String, String) {
-    let tenths = |bytes: u64| bytes as f64 * 10.0 / GB as f64;
-    (format!("{:.1} GB", tenths(needed).ceil() / 10.0), format!("{:.1} GB", tenths(available).floor() / 10.0))
-}
-
-/// A size in the unit that suits it.
-pub(crate) fn size_label(bytes: u64) -> String {
-    if bytes >= GB { gib(bytes) } else { format!("{} MB", bytes / MB) }
-}
-
-/// A size in whole megabytes, as the screen writes it: `1,229 MB`.
-pub(crate) fn megabytes(bytes: u64) -> String {
-    let whole = ((bytes as f64 / (1u64 << 20) as f64).round() as u64).to_string();
+/// A figure with the thousands of its whole part set apart, as every size on the screen
+/// has them: `1,229`, `3,722.7`.
+fn grouped(figure: &str) -> String {
+    let (whole, part) = figure.split_once('.').map_or((figure, None), |(whole, part)| (whole, Some(part)));
     let mut grouped = String::new();
     for (at, digit) in whole.chars().enumerate() {
         if at > 0 && (whole.len() - at).is_multiple_of(3) {
@@ -286,12 +298,56 @@ pub(crate) fn megabytes(bytes: u64) -> String {
         }
         grouped.push(digit);
     }
-    format!("{grouped} MB")
+    if let Some(part) = part {
+        grouped.push('.');
+        grouped.push_str(part);
+    }
+    grouped
 }
 
-/// How fast `bytes` came in over `seconds`: `86.0 MB/s`.
+/// What a drive has to have free and what it has, each to a tenth of a GB: the first
+/// rounded up and the second down, so that a drive a few megabytes short does not read as
+/// having exactly what is asked of it.
+fn need_and_free(needed: u64, available: u64) -> (String, String) {
+    (tenths_gb(tenths(needed).ceil()), tenths_gb(tenths(available).floor()))
+}
+
+/// Bytes in tenths of a GB.
+fn tenths(bytes: u64) -> f64 {
+    bytes as f64 * 10.0 / GB as f64
+}
+
+/// Whole tenths of a GB as a size: `4.2GB`.
+fn tenths_gb(tenths: f64) -> String {
+    format!("{}GB", grouped(&format!("{:.1}", tenths / 10.0)))
+}
+
+/// What the immediate way asks the drive to have free (`need`), as the line under a run that
+/// went the usual way and was turned down for room says it where that way is offered in its
+/// place: `즉시 패치 필요 공간: 4.2GB`. `free` is what the drive has free, which the sentence above
+/// the line says, rounded down.
+///
+/// The figure is rounded up, as what the usual way asks for is, and is never more than the
+/// figure of what is free: the way is offered only where the drive has what it asks for, and
+/// the dialog does not say otherwise. On a drive that has a few megabytes more than that, the
+/// two figures are the same.
+pub(crate) fn immediate_needs((need, free): (u64, u64)) -> String {
+    format!("즉시 패치 필요 공간: {}", tenths_gb(tenths(need).ceil().min(tenths(free).floor())))
+}
+
+/// A size in the unit that suits it.
+pub(crate) fn size_label(bytes: u64) -> String {
+    if bytes >= GB { gib(bytes) } else { format!("{}MB", grouped(&(bytes / MB).to_string())) }
+}
+
+/// A size in whole megabytes, as the screen writes it: `1,229MB`.
+pub(crate) fn megabytes(bytes: u64) -> String {
+    format!("{}MB", grouped(&((bytes as f64 / (1u64 << 20) as f64).round() as u64).to_string()))
+}
+
+/// How fast `bytes` came in over `seconds`: `86.0MB/s`.
 pub(crate) fn speed(bytes: u64, seconds: f64) -> String {
-    format!("{:.1} MB/s", bytes as f64 / MB as f64 / seconds)
+    format!("{:.1}MB/s", bytes as f64 / MB as f64 / seconds)
 }
 
 /// How long something took, to the second: `1분 35초`, and `59초` under a minute.
@@ -325,7 +381,8 @@ mod tests {
     fn a_download_that_failed_says_whether_to_look_at_the_server_or_at_the_line() {
         let failed =
             |status, detail: &str| describe_error(GAME, &Error::Download { status, detail: detail.to_owned() });
-        let at_the_server = ("패치 파일을 다운로드할 수 없습니다.".to_owned(), vec!["서버 응답 오류".to_owned()]);
+        let at_the_server =
+            ("패치 파일을 다운로드할 수 없습니다.".to_owned(), vec!["서버 응답에 오류가 발생했습니다.".to_owned()]);
         assert_eq!(failed(Some(503), "unexpected answer"), at_the_server);
         assert_eq!(failed(None, "the server went silent"), at_the_server);
         let on_the_way =
@@ -337,6 +394,23 @@ mod tests {
             let err = Error::Download { status: None, detail: detail.to_owned() };
             assert_eq!(describe_check_error(&err), "서버 요청 실패");
         }
+    }
+
+    /// A file the system would not work on. Under the sentence stands the number the system
+    /// gave the error, where it gave one, and nothing of its own words.
+    #[test]
+    fn a_file_the_system_would_not_work_on_is_said_with_the_number_of_the_error_alone() {
+        let failed = |source| describe_error(GAME, &Error::Io { what: "rename Base.wz".to_owned(), source });
+        let sentence = "파일 처리 중 오류가 발생했습니다.".to_owned();
+        assert_eq!(failed(std::io::Error::from_raw_os_error(5)), (sentence.clone(), vec!["오류 5".to_owned()]));
+        assert_eq!(failed(std::io::Error::from_raw_os_error(112)), (sentence.clone(), vec!["오류 112".to_owned()]));
+        assert_eq!(failed(std::io::Error::other("held")), (sentence, Vec::new()));
+    }
+
+    #[test]
+    fn a_run_that_was_paused_or_that_another_is_in_the_way_of_is_said_so() {
+        assert_eq!(describe_error(GAME, &Error::Stopped), ("패치를 일시 정지했습니다.".to_owned(), Vec::new()));
+        assert_eq!(sentence(GAME, &Problem::AlreadyRunning), "패치가 진행 중입니다.");
     }
 
     /// The record an apply keeps so that it can be undone cannot be read. Wherever that is
@@ -368,7 +442,7 @@ mod tests {
     fn a_work_folder_that_leads_elsewhere_is_named_wherever_it_is_in_the_way() {
         let work = PathBuf::from(r"C:\Nexon\Maple\.maple-fast-patch");
         let linked = Error::Blocked(vec![Problem::OutsideInstall { dir: work }]);
-        let sentence = r"설치 경로 밖으로 연결된 폴더가 있습니다. (C:\Nexon\Maple\.maple-fast-patch)";
+        let sentence = "설치 경로 밖으로 연결된 폴더가 있습니다.\nC:\\Nexon\\Maple\\.maple-fast-patch";
         // A run that is turned down for it, and a delete that is: the sentence itself.
         assert_eq!(describe_run_error(GAME, &linked, false), (sentence.to_owned(), Vec::new()));
         assert!(turned_down(&linked));
@@ -382,7 +456,7 @@ mod tests {
     #[test]
     fn another_patch_file_for_a_half_patched_folder_is_called_that() {
         let (message, details) = describe_run_error(GAME, &left_over(), true);
-        assert_eq!(message, "진행 중인 패치와 다른 패치 파일입니다.");
+        assert_eq!(message, "이전 패치와 다른 파일입니다.");
         // The right file is still in the folder. Nothing is said about installing again.
         assert!(details.is_empty());
     }
@@ -405,8 +479,8 @@ mod tests {
     fn a_patch_file_the_server_replaced_says_so_with_what_is_left_to_do() {
         let pinned = Error::PinnedToOtherPatch { pinned: "a".to_owned(), offered: "b".to_owned() };
         let (message, details) = describe_error(GAME, &pinned);
-        assert_eq!(message, "진행 중인 패치와 다른 패치 파일입니다.");
-        assert_eq!(details, ["같은 패치 파일이 없으면 게임을 다시 설치해 주세요."]);
+        assert_eq!(message, "이전 패치와 다른 파일입니다.");
+        assert_eq!(details, ["이전 패치 파일이 없으면 게임을 다시 설치해 주세요."]);
         // Neither of the two ids is for the screen.
         assert!(!format!("{message}{details:?}").contains(['a', 'b']));
     }
@@ -414,8 +488,62 @@ mod tests {
     #[test]
     fn no_room_says_what_is_needed_and_what_is_there() {
         let (message, details) = describe_error(GAME, &no_room(Vec::new()));
-        assert_eq!(message, "디스크 공간이 부족합니다.\nC: 여유 공간을 34.6 GB 이상 확보해 주세요. (현재 15.8 GB)");
+        assert_eq!(
+            message,
+            "디스크 공간이 부족합니다.\nC: 드라이브의 여유 공간을 34.6GB 이상 확보해 주세요(현재 15.8GB)."
+        );
         assert!(details.is_empty());
+    }
+
+    /// The sentence names the drive by its letter, however the engine writes the volume. A
+    /// volume without a letter, or one that is not known, is not named: the sentence speaks of
+    /// the space alone.
+    #[test]
+    fn no_room_names_the_drive_where_it_has_a_letter_and_nothing_where_it_has_none() {
+        let short = |volume: &str| {
+            let problem = Problem::NotEnoughSpace { volume: volume.to_owned(), needed: 3 << 30, available: 1 << 30 };
+            sentence(GAME, &problem)
+        };
+        let named = |drive: &str| {
+            format!("디스크 공간이 부족합니다.\n{drive}여유 공간을 3.0GB 이상 확보해 주세요(현재 1.0GB).")
+        };
+        assert_eq!(short("D:"), named("D: 드라이브의 "));
+        assert_eq!(short(r"\\?\E:"), named("E: 드라이브의 "));
+        for unnamed in ["", "/", r"\\NAS\GAMES"] {
+            assert_eq!(short(unnamed), named(""), "{unnamed:?}");
+        }
+    }
+
+    /// The line that offers the immediate way says what it asks for as the sentence above it
+    /// says what the usual way asks for: to a tenth of a GB, rounded up. On a drive that has
+    /// barely that free, it says no more than the sentence says is free.
+    #[test]
+    fn the_immediate_ways_line_rounds_what_it_asks_for_as_the_sentence_above_it_does() {
+        let plenty = 160 << 30;
+        assert_eq!(immediate_needs((4 << 30, plenty)), "즉시 패치 필요 공간: 4.0GB");
+        // A byte over a tenth is the next tenth.
+        assert_eq!(immediate_needs(((4 << 30) + 1, plenty)), "즉시 패치 필요 공간: 4.1GB");
+        let (message, _) = describe_error(GAME, &no_room(Vec::new()));
+        assert!(message.contains("34.6GB 이상"), "{message}");
+        assert_eq!(immediate_needs((37_151_000_000, 37_152_000_000)), "즉시 패치 필요 공간: 34.6GB");
+        // The main patch of the rehearsal, 1.2.420 to 1.2.421: 4,294 MB on a drive that has
+        // 4,295 MB free. Rounded up alone, it would read as more than the drive has.
+        let (need, free) = (4_503_574_237, 4_503_633_920);
+        assert_eq!(immediate_needs((need, free)), "즉시 패치 필요 공간: 4.1GB");
+        let short = Problem::NotEnoughSpace { volume: "C:".to_owned(), needed: 37_046_832_669, available: free };
+        assert!(sentence(GAME, &short).ends_with("(현재 4.1GB)."), "{}", sentence(GAME, &short));
+        // Never more than what is free, wherever the two fall within their tenths.
+        let figure = |said: &str| {
+            let figure = said.strip_suffix("GB").and_then(|said| said.rsplit(' ').next());
+            figure.and_then(|gb| gb.parse::<f64>().ok()).expect("a figure")
+        };
+        for free in (need..need + 2 * (GB / 10)).step_by(7_777_777) {
+            let short = Problem::NotEnoughSpace { volume: "C:".to_owned(), needed: 37_046_832_669, available: free };
+            let has = sentence(GAME, &short);
+            let has =
+                has.strip_suffix("GB).").and_then(|has| has.rsplit(' ').next()).and_then(|gb| gb.parse::<f64>().ok());
+            assert!(figure(&immediate_needs((need, free))) <= has.expect("a figure"), "{free}");
+        }
     }
 
     /// The immediate way was chosen on a drive that does not take it. The run is turned
@@ -465,18 +593,18 @@ mod tests {
         // Rounded as the page rounds the time a run still needs: up to ten seconds, and
         // in minutes from 55 seconds on.
         let table = [
-            (4.0, "약 10초가"),
-            (30.0, "약 30초가"),
-            (31.0, "약 40초가"),
-            (54.9, "약 60초가"),
-            (55.0, "약 1분이"),
-            (89.0, "약 1분이"),
-            (90.0, "약 2분이"),
-            (586.0, "약 10분이"),
+            (4.0, "약 10초"),
+            (30.0, "약 30초"),
+            (31.0, "약 40초"),
+            (54.9, "약 60초"),
+            (55.0, "약 1분"),
+            (89.0, "약 1분"),
+            (90.0, "약 2분"),
+            (586.0, "약 10분"),
         ];
         for (seconds, about) in table {
             let asked = asks_to_check_files(Some(seconds));
-            assert_eq!(asked, format!("게임 파일을 검사하시겠습니까?\n{about} 걸립니다."), "{seconds}");
+            assert_eq!(asked, format!("게임 파일을 검사하시겠습니까?\n소요 시간: {about}"), "{seconds}");
         }
         // Where the drive was not timed, nothing is said of the time.
         assert_eq!(asks_to_check_files(None), "게임 파일을 검사하시겠습니까?");
@@ -484,13 +612,25 @@ mod tests {
 
     #[test]
     fn sizes_are_written_in_whole_megabytes_with_the_thousands_set_apart() {
-        assert_eq!(megabytes(0), "0 MB");
-        assert_eq!(megabytes(524_287), "0 MB");
-        assert_eq!(megabytes(524_288), "1 MB");
-        assert_eq!(megabytes(999 << 20), "999 MB");
-        assert_eq!(megabytes(1_288_490_189), "1,229 MB");
-        assert_eq!(megabytes(34_359_738_368), "32,768 MB");
-        assert_eq!(megabytes(1_234_567 << 20), "1,234,567 MB");
+        assert_eq!(megabytes(0), "0MB");
+        assert_eq!(megabytes(524_287), "0MB");
+        assert_eq!(megabytes(524_288), "1MB");
+        assert_eq!(megabytes(999 << 20), "999MB");
+        assert_eq!(megabytes(1_288_490_189), "1,229MB");
+        assert_eq!(megabytes(34_359_738_368), "32,768MB");
+        assert_eq!(megabytes(1_234_567 << 20), "1,234,567MB");
+    }
+
+    #[test]
+    fn sizes_in_gb_have_the_thousands_set_apart_as_well() {
+        assert_eq!(gib(34 << 30), "34.0GB");
+        assert_eq!(gib((3722 << 30) + (717 << 20)), "3,722.7GB");
+        assert_eq!(whole_gb(476 << 30), "476GB");
+        assert_eq!(whole_gb(1863 << 30), "1,863GB");
+        assert_eq!(size_label(999 << 20), "999MB");
+        assert_eq!(size_label(1000 << 20), "1,000MB");
+        assert_eq!(size_label(1500 << 30), "1,500.0GB");
+        assert_eq!(immediate_needs((1200 << 30, 1300 << 30)), "즉시 패치 필요 공간: 1,200.0GB");
     }
 
     #[test]

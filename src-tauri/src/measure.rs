@@ -75,8 +75,6 @@ pub(crate) struct Storage {
     pub(crate) file_system: String,
     /// How long the drive took to get to a place on itself, when the engine tried that.
     pub(crate) seek_ms: Option<f64>,
-    /// The engine takes it for a hard disk.
-    pub(crate) slow: bool,
     pub(crate) readers: usize,
     pub(crate) checkers: usize,
 }
@@ -134,17 +132,25 @@ pub(crate) fn report_text(app: &AppHandle, measure: &Measure, seconds: u64, outc
         machine.threads,
         whole_gb(machine.ram_bytes)
     ));
+    lines.extend(drive_line(measure));
+    if let Some(storage) = &measure.storage {
+        lines.push(format!("읽기 스레드 {} · 검사 스레드 {}", storage.readers, storage.checkers));
+    }
+    lines.join("\n")
+}
+
+/// The line of a measurement about the game's drive: its letter and file system, how long it
+/// took to get to a place on itself, how big it is and what was free. `None` where nothing of
+/// it is known.
+fn drive_line(measure: &Measure) -> Option<String> {
     let storage = measure.storage.as_ref();
     let named: Vec<String> = [drive_letter(&measure.install), storage.map(|storage| storage.file_system.clone())]
         .into_iter()
         .flatten()
         .collect();
-    // Whether it is a hard disk is the engine's guess from how long the drive took. Where
-    // it did not try the drive, there is no guess to pass on.
-    let seek = storage.and_then(|storage| {
-        let kind = if storage.slow { "HDD" } else { "SSD" };
-        Some(format!("탐색 {:.1} ms ({kind}로 추정)", storage.seek_ms?))
-    });
+    // How long the drive took, as it was timed. Where the engine did not try the drive, there
+    // is nothing to pass on.
+    let seek = storage.and_then(|storage| Some(format!("탐색 지연 {:.1}ms", storage.seek_ms?)));
     let drive: Vec<String> = [
         (!named.is_empty()).then(|| named.join(" ")),
         seek,
@@ -154,13 +160,7 @@ pub(crate) fn report_text(app: &AppHandle, measure: &Measure, seconds: u64, outc
     .into_iter()
     .flatten()
     .collect();
-    if !drive.is_empty() {
-        lines.push(format!("게임 드라이브: {}", drive.join(" · ")));
-    }
-    if let Some(storage) = storage {
-        lines.push(format!("읽기 스레드 {} · 검사 스레드 {}", storage.readers, storage.checkers));
-    }
-    lines.join("\n")
+    (!drive.is_empty()).then(|| format!("게임 드라이브: {}", drive.join(" · ")))
 }
 
 /// The lines of a measurement that say how long each step took, over every run of the
@@ -188,8 +188,8 @@ fn step_lines(measure: &Measure) -> Vec<String> {
 /// replaced as they were built (`immediate`). `None` for a patch run in one go the safe way.
 fn notes(measure: &Measure, immediate: bool) -> Option<String> {
     let notes: Vec<String> = [
-        (measure.pauses > 0).then(|| format!("일시정지 {}회", measure.pauses)),
-        measure.carried.then(|| "이전 실행분 포함".to_owned()),
+        (measure.pauses > 0).then(|| format!("일시 정지 {}회", measure.pauses)),
+        measure.carried.then(|| "이전 실행 기록 포함".to_owned()),
         immediate.then(|| "즉시 패치".to_owned()),
     ]
     .into_iter()
@@ -224,7 +224,7 @@ mod tests {
         measure.take_up(&record(first.files, first.pauses));
         measure.add_unfinished(0, true);
         measure.add_unfinished(0, true);
-        assert_eq!(notes(&measure, false).as_deref(), Some("일시정지 3회 · 이전 실행분 포함"));
+        assert_eq!(notes(&measure, false).as_deref(), Some("일시 정지 3회 · 이전 실행 기록 포함"));
     }
 
     /// A patch that puts 716 files in place and removes 2, of which one run reports 718.
@@ -288,8 +288,29 @@ mod tests {
         took(&mut measure, 4, 53.0);
         took(&mut measure, 5, 4.0);
         let lines = step_lines(&measure);
-        assert_eq!(lines[0], "- 패치 파일 다운로드: 14.0초 (87.8 MB/s)");
+        assert_eq!(lines[0], "- 패치 파일 다운로드: 14.0초 (87.8MB/s)");
         assert_eq!(lines[1..], ["- 패치 파일 검사: 4.0초", "- 새 게임 파일 생성: 93.0초", "- 게임 파일 반영: 4.0초"]);
+    }
+
+    /// The game's drive is said by what was timed and read of it, and by no guess at what kind
+    /// of drive it is.
+    #[test]
+    fn the_game_drive_is_said_by_what_was_timed_and_read_of_it() {
+        let storage = |seek_ms| Storage { file_system: "NTFS".to_owned(), seek_ms, readers: 4, checkers: 8 };
+        let timed = Measure {
+            install: PathBuf::from(r"C:\Nexon\Maple"),
+            storage: Some(storage(Some(0.42))),
+            space: Some((512 << 30, 200 << 30)),
+            ..Measure::default()
+        };
+        assert_eq!(
+            drive_line(&timed).as_deref(),
+            Some("게임 드라이브: C: NTFS · 탐색 지연 0.4ms · 전체 512GB · 여유 200GB")
+        );
+        // Where the engine did not try the drive, the line goes on without it.
+        let untimed = Measure { storage: Some(storage(None)), ..timed.clone() };
+        assert_eq!(drive_line(&untimed).as_deref(), Some("게임 드라이브: C: NTFS · 전체 512GB · 여유 200GB"));
+        assert_eq!(drive_line(&Measure::default()), None);
     }
 
     #[test]
