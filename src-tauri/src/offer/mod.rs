@@ -27,6 +27,7 @@ use crate::records::{
     at_final, install_dir, install_mark, installed_version, known_minor, latest_seen, patch_cache, record_minor,
     run_target, see_latest, settle_version, version_proven,
 };
+use crate::settings::PatchAlert;
 use crate::state::{Availability, Found, Patcher, Site, Target};
 use crate::window::notify;
 use crate::wording::{PUT_BACK_FIRST, describe_check_error, describe_problem, drive_letter};
@@ -240,10 +241,17 @@ pub(crate) fn availability(app: &AppHandle, patcher: &Patcher, site: &Site) -> C
     let checked = check(patcher, site, &Published::of(site), &mut appeared);
     // Tell the user when a patch appears while the app sits waiting for it. Not on the first
     // look: then the ready screen already shows it.
-    if let Some(target) = appeared {
-        notify(app, site, &registered(&target));
+    let alert = patcher.settings.lock().unwrap().patch_alert;
+    if let Some(word) = appeared.and_then(|target| announced(&target, alert)) {
+        notify(app, site, &word);
     }
     checked
+}
+
+/// What the user is told of `target`, a patch that has appeared on the server. Nothing
+/// failed, so they are told only where `alert` is [`PatchAlert::All`].
+fn announced(target: &Target, alert: PatchAlert) -> Option<String> {
+    alert.shows(false).then(|| registered(target))
 }
 
 /// What is said of a patch that has appeared on the server: the version it leads to and

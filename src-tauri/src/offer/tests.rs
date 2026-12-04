@@ -561,6 +561,22 @@ fn a_patch_that_appears_is_announced_by_its_version_and_its_kind() {
     assert_eq!(checked(&made), None);
 }
 
+/// A patch that appears is no failure: it is announced where the user wants every
+/// notification about patches, and not where they want those of failures only, or none.
+#[test]
+fn a_patch_that_appears_is_announced_only_where_every_patch_notification_is_wanted() {
+    let mut made = Made::of(&mfp_kms::LIVE, "appeared-alert", StandIns::at_version(900));
+    let mut appeared = None;
+    check(&made.patcher, made.site(), &made.shelf, &mut appeared);
+    made.main_patch(900, 901, &[]);
+    check(&made.patcher, made.site(), &made.shelf, &mut appeared);
+    let target = appeared.expect("the patch that appeared");
+    let word = "Ver 1.2.901 클라이언트 패치가 등록되었습니다.";
+    assert_eq!(announced(&target, PatchAlert::All).as_deref(), Some(word));
+    assert_eq!(announced(&target, PatchAlert::Failures), None);
+    assert_eq!(announced(&target, PatchAlert::Off), None);
+}
+
 /// Most PCs have no test client. For a client that is not installed the check has
 /// its answer without asking anything, and leaves nothing behind.
 #[test]

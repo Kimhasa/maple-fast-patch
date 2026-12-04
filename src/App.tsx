@@ -13,6 +13,8 @@ export default function App() {
   const v = patcher.view(s);
   const { update } = s.app;
   const dialogOpen = s.dialog !== "none";
+  /** An address takes room across. Three answers side by side take a little more than a dialog has. */
+  const across = s.dialog === "address" ? "wide" : s.dialog === "failed" && v.offer ? "offer" : "";
 
   useEffect(() => patcher.init(), []);
 
@@ -59,7 +61,13 @@ export default function App() {
           {v.page === "settings" ? (
             <SettingsPage settings={s.app.settings} inert={dialogOpen} />
           ) : v.page === "diagnosis" ? (
-            <DiagnosisPage sites={s.app.sites} checks={s.checks} copied={s.reportCopied} inert={dialogOpen} />
+            <DiagnosisPage
+              sites={s.app.sites}
+              tab={s.tab}
+              checks={s.checks}
+              copied={s.reportCopied}
+              inert={dialogOpen}
+            />
           ) : (
             v.site && (
               <ServerPage
@@ -68,14 +76,15 @@ export default function App() {
                 v={v}
                 settings={s.app.settings}
                 copied={s.copied}
+                failureCopied={s.failureCopied}
                 inert={dialogOpen}
               />
             )
           )}
 
           {dialogOpen && (
-            <div className={`dim ${v.site ? "" : "whole"}`}>
-              <div className={`dlg ${s.dialog === "address" ? "wide" : ""}`}>
+            <div className={`dim ${v.site ? (v.bars ? "run" : "") : "whole"}`}>
+              <div className={`dlg ${across}`}>
                 <div className="hd">
                   <b>MAPLE FAST PATCH</b>
                   <button title="닫기" onClick={patcher.closeDialog}>
@@ -92,15 +101,34 @@ export default function App() {
   );
 }
 
+/**
+ * A paragraph of a dialog. The size a sentence closes on, as in "(현재 15.8GB).", is kept
+ * whole: where the line is too short for it, all of it goes on to the next line.
+ */
+function Said({ text, className }: { text: string; className?: string }) {
+  const parts = text.split(/(\(현재 [^()]*\)\.?)/);
+  return (
+    <p className={className}>
+      {parts.map((part, index) =>
+        index % 2 === 1 ? (
+          <span key={index} className="whole">
+            {part}
+          </span>
+        ) : (
+          part
+        ),
+      )}
+    </p>
+  );
+}
+
 /** What a dialog says. Its main button takes the keyboard, so Enter answers it. */
 function DialogBody({ s, v }: { s: patcher.State; v: ReturnType<typeof patcher.view> }) {
   if (s.dialog === "blocked") {
     return (
       <div className="bd">
         {v.inTheWay.map((message, index) => (
-          <p key={message} className={index > 0 ? "why" : undefined}>
-            {message}
-          </p>
+          <Said key={message} text={message} className={index > 0 ? "why" : undefined} />
         ))}
         <button className="primary" onClick={patcher.closeDialog} autoFocus>
           확인
@@ -145,7 +173,7 @@ function DialogBody({ s, v }: { s: patcher.State; v: ReturnType<typeof patcher.v
         <p>{"패치가 진행 중입니다.\n백그라운드에서 계속 진행하시겠습니까?"}</p>
         <div className="pair">
           <button className="primary" onClick={() => patcher.answerClosing(true)} autoFocus>
-            확인
+            계속 진행
           </button>
           <button className="primary second" onClick={() => patcher.answerClosing(false)}>
             종료
@@ -170,18 +198,47 @@ function DialogBody({ s, v }: { s: patcher.State; v: ReturnType<typeof patcher.v
     );
   }
   if (!s.failure) return null;
+  const ok = (
+    <button className="primary" onClick={patcher.closeDialog} autoFocus>
+      확인
+    </button>
+  );
+  // What is copied of a run that failed is of that run. What has no run behind it has only
+  // the one button. A run that went the usual way and was turned down for room has the
+  // immediate way beside 확인, where the backend offers it, and a line that says what it
+  // needs. 확인 keeps the keyboard: Enter changes nothing.
+  const { of } = s.failure;
+  const { offer } = v;
   return (
     <div className="bd">
       <p>{s.failure.title}</p>
-      {s.failure.message && <p className="why">{s.failure.message}</p>}
+      {s.failure.message && <Said text={s.failure.message} className="why" />}
       {s.failure.details.map((detail) => (
         <p key={detail} className="why detail">
           {detail}
         </p>
       ))}
-      <button className="primary" onClick={patcher.closeDialog} autoFocus>
-        확인
-      </button>
+      {offer && <p className="why">{offer.line}</p>}
+      {of ? (
+        <div className="pair">
+          <button className="primary second copy" onClick={() => patcher.copyFailure(of.server, of.id)}>
+            {patcher.copyFailureWord(s.failureCopied, of.server, of.id)}
+          </button>
+          {offer && (
+            <button
+              className="primary second offer"
+              title={patcher.immediateWarning}
+              disabled={!offer.enabled}
+              onClick={() => patcher.startImmediate(offer.server)}
+            >
+              즉시 패치로 변경
+            </button>
+          )}
+          {ok}
+        </div>
+      ) : (
+        ok
+      )}
     </div>
   );
 }
