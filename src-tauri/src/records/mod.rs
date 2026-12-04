@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mfp_engine::{Error, detect};
+use mfp_kms::Client;
 
 use crate::address::file_at;
 use crate::offer::{Shelf, full_label, version_name};
@@ -290,6 +291,73 @@ pub(crate) fn forget_version(site: &Site, install: &Path) {
             let _ = std::fs::remove_file(dir.join(record));
         }
     }
+}
+
+/// The file with the last run that finished applying a patch to an install folder.
+const LAST_PATCH: &str = "last-patch";
+/// The last moment, in seconds since 1970, that the page can write as a date: where the dates
+/// of JavaScript end, 8.64e15 milliseconds. A clock of Windows never comes near it.
+const LAST_MOMENT: u64 = 8_640_000_000_000;
+
+/// The last run of this app that finished applying a patch to an install folder: when it
+/// finished, and where the patch led to. A run that failed or was paused is none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Patched {
+    /// The main version the patch led to, and the minor where it was a minor patch. Nothing
+    /// for a patch at an address the user gave that is none of the client's own: where such
+    /// a patch leads is not known.
+    pub(crate) to: Option<(u32, Option<u32>)>,
+    /// When the run finished, in seconds since 1970.
+    pub(crate) at: u64,
+}
+
+impl Patched {
+    /// The version the patch led to, as the version lines write one, where that is known.
+    pub(crate) fn label(&self, client: &Client) -> Option<String> {
+        self.to.map(|(version, minor)| match minor {
+            Some(minor) => full_label(client, version, minor),
+            None => version_name(client, version),
+        })
+    }
+
+    /// The record as it is kept, on one line: when, then the version and the minor as far
+    /// as they are known. `1795000000 421 4`, `1795000000 421`, `1795000000`.
+    fn written(&self) -> String {
+        match self.to {
+            Some((version, Some(minor))) => format!("{} {version} {minor}", self.at),
+            Some((version, None)) => format!("{} {version}", self.at),
+            None => self.at.to_string(),
+        }
+    }
+
+    /// Reads what [`Patched::written`] wrote. Anything else is no record, and so is a moment
+    /// past [`LAST_MOMENT`]: no run finished then.
+    fn read(said: &str) -> Option<Patched> {
+        let mut words = said.split(' ');
+        let at = words.next()?.parse::<u64>().ok().filter(|&at| at <= LAST_MOMENT)?;
+        let mut number = || words.next().map(|word| word.parse::<u32>().ok());
+        let to = match (number(), number(), number()) {
+            (None, _, _) => None,
+            (Some(version), None, _) => Some((version?, None)),
+            (Some(version), Some(minor), None) => Some((version?, Some(minor?))),
+            (Some(_), Some(_), Some(_)) => return None,
+        };
+        Some(Patched { to, at })
+    }
+}
+
+/// The last run of this app that finished applying a patch to `install`, for as long as the
+/// folder's files are as that run left them: once they are not, the folder may be another
+/// install, or one that was patched by something else since. A record that cannot be read
+/// is none. Each client keeps its own; see [`records`].
+pub(crate) fn last_patch(site: &Site, install: &Path) -> Option<Patched> {
+    Patched::read(&read_under_mark(site, install, LAST_PATCH)?)
+}
+
+/// Writes down that a run has just finished applying a patch to `install`, as `patched`
+/// says. It takes the place of the record of the run before.
+pub(crate) fn record_patched(site: &Site, install: &Path, patched: Patched) {
+    write_under_mark(site, install, LAST_PATCH, &patched.written());
 }
 
 /// What an unfinished run wrote down about itself, for the run that takes the same patch up

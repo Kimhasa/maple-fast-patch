@@ -325,6 +325,106 @@ fn the_patch_at_an_address_among_the_clients_own_is_known_as_a_check_knows_it() 
     assert_eq!(patch_at(&made.site, "https://maplestory.dn.nexoncdn.co.krT/00421/00420to00421.patch", 1), None);
 }
 
+/// A moment of the tests' own, in seconds since 1970.
+const FINISHED: u64 = 1_795_000_000;
+
+#[test]
+fn the_last_patch_is_read_back_as_it_was_written() {
+    let made = Made::new("last-patch");
+    assert_eq!(last_patch(&made.site, &made.install), None);
+    let patches = [
+        // A minor patch, a main one, and one at an address the user gave that leads nobody
+        // knows where.
+        (Some((421, Some(4))), "1795000000 421 4"),
+        (Some((422, None)), "1795000000 422"),
+        (None, "1795000000"),
+    ];
+    for (to, written) in patches {
+        let patched = Patched { to, at: FINISHED };
+        record_patched(&made.site, &made.install, patched);
+        assert_eq!(made.kept("last-patch"), format!("{written}\n{MARK}"));
+        assert_eq!(last_patch(&made.site, &made.install), Some(patched));
+    }
+    // It is a file of its own, which a release from before it does not know of and leaves
+    // alone, and it is the only one written.
+    let dir = records(&made.site, &made.install).unwrap();
+    let files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|file| file.file_name()).collect();
+    assert_eq!(files, ["last-patch"]);
+    // The version it led to is written as the version lines write one.
+    let label = |to| Patched { to, at: FINISHED }.label(&mfp_kms::LIVE);
+    assert_eq!(label(Some((421, Some(4)))).as_deref(), Some("Ver 1.2.421 마이너버전(4)"));
+    assert_eq!(label(Some((422, None))).as_deref(), Some("Ver 1.2.422"));
+    assert_eq!(label(None), None);
+    assert_eq!(Patched { to: Some((1208, None)), at: FINISHED }.label(&mfp_kms::TEST).as_deref(), Some("Ver 1.2.208"));
+}
+
+/// A record is a file on the PC: one that was cut off, or that anything else wrote, is no
+/// record, and nothing is made of it.
+#[test]
+fn a_last_patch_that_cannot_be_read_is_no_record() {
+    let made = Made::new("last-patch-unreadable");
+    let unreadable = [
+        "",
+        "yesterday",
+        "1795000000 421 4 5",
+        "1795000000 4a1",
+        "1795000000 421 four",
+        "1795000000  421",
+        "-1795000000 421",
+        "1795000000 Ver 1.2.421",
+        "1795000000 99999999999",
+        // Moments no page can write as a date.
+        "9000000000000 421 4",
+        "18446744073709551615 421 4",
+    ];
+    for said in unreadable {
+        made.given("last-patch", &format!("{said}\n{MARK}"));
+        assert_eq!(last_patch(&made.site, &made.install), None, "{said:?}");
+    }
+    // The last one it can write is a moment like any other.
+    made.given("last-patch", &format!("8640000000000 421 4\n{MARK}"));
+    let last = Patched { to: Some((421, Some(4))), at: 8_640_000_000_000 };
+    assert_eq!(last_patch(&made.site, &made.install), Some(last));
+    // Nor is one without the mark of the folder, as a write that was cut off leaves it.
+    made.given("last-patch", "1795000000 421 4");
+    assert_eq!(last_patch(&made.site, &made.install), None);
+}
+
+/// The record is of the folder as the run left it. Once its files show another mark, it
+/// may be another install, or the game was patched by something else since; another folder
+/// has records of its own; and the test world keeps its own in its data folder.
+#[test]
+fn the_last_patch_is_of_the_one_folder_it_was_applied_to_as_that_run_left_it() {
+    let made = Made::new("last-patch-elsewhere");
+    let patched = Patched { to: Some((421, Some(4))), at: FINISHED };
+    record_patched(&made.site, &made.install, patched);
+    assert_eq!(last_patch(&made.site, &made.install), Some(patched));
+
+    // A copy of the folder, with the same game program, is another folder all the same.
+    let copy = made.install.with_file_name("Copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::copy(made.install.join("MapleStory.exe"), copy.join("MapleStory.exe")).unwrap();
+    assert_eq!(last_patch(&made.site, &copy), None);
+    // The test world keeps its own, even of a folder that holds both clients' programs under
+    // the same mark.
+    let test = Site::of(&mfp_kms::TEST, made.site.data.join("test"), StandIns::default(), Registered::nowhere());
+    std::fs::copy(made.install.join("MapleStory.exe"), made.install.join(mfp_kms::TEST.game_program)).unwrap();
+    assert_eq!(install_mark(&test, &made.install), install_mark(&made.site, &made.install));
+    assert_eq!(last_patch(&test, &made.install), None);
+    let tested = Patched { to: Some((1208, None)), at: FINISHED + 60 };
+    record_patched(&test, &made.install, tested);
+    assert_eq!(last_patch(&test, &made.install), Some(tested));
+    assert_eq!(last_patch(&made.site, &made.install), Some(patched));
+
+    made.given("last-patch", "1795000000 421 4\n4096 1763999999");
+    assert_eq!(last_patch(&made.site, &made.install), None);
+    // What is forgotten of a run that has ended, or of what it left, is of that run: the
+    // record of the last patch stays.
+    record_patched(&made.site, &made.install, patched);
+    forget_left_run(&made.site, &made.install);
+    assert_eq!(last_patch(&made.site, &made.install), Some(patched));
+}
+
 #[test]
 fn a_run_that_is_forgotten_leaves_none_of_its_records() {
     let made = Made::new("forget");

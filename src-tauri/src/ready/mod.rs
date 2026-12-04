@@ -1,7 +1,8 @@
 //! The install folder: the look at it that the ready screen is made from, with the checks
 //! made before a patch may start, the folder the user picks, and what an unfinished run left
 //! behind. Also what the desk has done for a look to be whole: a folder put back after an
-//! apply that was cut off in it, and a patch file on this PC read for the room its run needs.
+//! apply that was cut off in it, and a patch file on this PC read for the room its run needs,
+//! where a run of it that was turned down has not handed on what it read.
 
 #[cfg(test)]
 mod tests;
@@ -25,13 +26,13 @@ use crate::offer::full_label;
 use crate::patching::taskbar_progress;
 use crate::records::{
     Left, choose_dir, chosen_dir, forget_left_run, forget_version, found_unproven, install_dir, installed_version,
-    kept_as, known_minor, left_record, patched_before, to_apply, unsettled,
+    kept_as, known_minor, last_patch, left_record, patched_before, to_apply, unsettled, version_proven,
 };
-use crate::state::{Check, CheckKind, Patcher, Site, Status, Target};
+use crate::state::{Check, CheckKind, LastPatch, Patcher, Site, Status, Target};
 use crate::window::pick_folder;
 use crate::wording::{
-    self, NO_FOLDER, describe_error, describe_problem, drive_letter, gib, no_folder_of, not_the_games_folder, sentence,
-    size_label,
+    self, NO_FOLDER, RUN_AT_WORK, describe_error, describe_problem, drive_letter, gib, no_folder_of,
+    not_the_games_folder, sentence, size_label,
 };
 
 /// What there is to see of the install folder of `site`: the folder, the checks made before
@@ -41,17 +42,24 @@ use crate::wording::{
 ///
 /// Whoever wants to know asks [`look_now`], which also keeps what is found.
 pub(crate) fn look(site: &Site, running: bool, immediate: bool) -> Status {
-    look_by(site, running, immediate, &room_of)
+    look_by(site, running, immediate, &room_of, &drive_of)
+}
+
+/// What the drive of `dir` has free, where that can be read, and what kind of drive it is.
+fn drive_of(dir: &Path) -> (Option<u64>, Volume) {
+    (preflight::free_space(dir).ok(), storage::look(dir, None))
 }
 
 /// The look behind [`look`], with what a run of a patch file on this PC asks the drive to
-/// have free told by `room_of`; see [`room_of`]. A test has no patch file to read that from,
-/// and tells it in its place.
-fn look_by(
+/// have free told by `room_of` (see [`room_of`]), and what the drive of the game folder has
+/// free and what kind of drive it is told by `drive` (see [`drive_of`]). A test has no patch
+/// file to read the first from, nor a drive of its choosing, and tells both in their place.
+pub(crate) fn look_by(
     site: &Site,
     running: bool,
     immediate: bool,
     room_of: &dyn Fn(&Site, &Path, &Path) -> Option<Room>,
+    drive: &dyn Fn(&Path) -> (Option<u64>, Volume),
 ) -> Status {
     let install_dir = install_dir(site);
     // Whatever line of the log comes to have this folder in it names it as what it is.
@@ -80,9 +88,22 @@ fn look_by(
     let whole = !half_patched && !cut_off && unreadable.is_none();
     let said = |dir: &&Path| whole && unsettled(site, dir).is_none() && !found_unproven(site, dir);
     let at = game_dir.filter(said).and_then(|dir| Some((dir, installed_version(site, dir)?)));
-    let version =
-        at.map(|(dir, version)| full_label(site.client, version, known_minor(site, dir, version).unwrap_or(1)));
+    // Of a minor that nothing has found out, the first is shown.
+    let shown = at.map(|(dir, version)| (dir, version, known_minor(site, dir, version).unwrap_or(1)));
+    let version = shown.map(|(_, version, minor)| full_label(site.client, version, minor));
+    // What is shown is known for certain where this app patched the folder to it or proved
+    // it, and not where it is the registry's word. A folder whose minor nothing has found
+    // out is at the first minor or a later one, so the first never says more than is so.
+    let known_at = shown
+        .filter(|(dir, version, _)| version_proven(site, dir, *version))
+        .map(|(_, version, minor)| (version, minor));
     let next_address = at.map(|(_, version)| site.patch_url(version, version + 1));
+    // What this app last patched the folder to, and when, is said where the folder's
+    // version is: of a whole game folder.
+    let last_patch = game_dir
+        .filter(|_| whole)
+        .and_then(|dir| last_patch(site, dir))
+        .map(|patched| LastPatch { version: patched.label(site.client), at: patched.at.saturating_mul(1000) });
     // Putting the folder back is not done here: it can take as long as a check of the
     // game files, and is begun by the desk; see [`heal_begins`]. What is seen here is how
     // that stands. While the last attempt has failed (a file is held open, say) the folder
@@ -100,8 +121,13 @@ fn look_by(
     };
     let putting_back = can_be_put_back && not_restored.is_none();
     let way = Way { chosen: immediate, half_patched };
+    // What the drive of the game folder has free, and whether it takes the immediate way.
+    // Nothing of it is asked for a folder that is no game folder.
+    let (free, volume) = game_dir.map(drive).unzip();
+    let free = free.flatten();
     let mut unread_patch = None;
     let mut room_needed = None;
+    let mut immediate_fits = None;
     let mut checks = match &install_dir {
         None => vec![match chosen_dir(site) {
             Some(dir) => Check::failed(
@@ -155,7 +181,11 @@ fn look_by(
                         let room = on_pc.as_ref().and_then(|file| room_of(site, dir, file));
                         unread_patch = on_pc.filter(|file| !running && room.is_none() && !is_read(site, file));
                         room_needed = room.as_ref().map(|room| (room.safe, room.immediate));
-                        space_check(game, dir, target.as_ref(), room, way)
+                        immediate_fits = free.zip(room).and_then(|(free, room)| {
+                            let takes_immediate = || volume.as_ref().is_some_and(Volume::takes_immediate);
+                            fits_immediate_only(free, room, way, takes_immediate)
+                        });
+                        space_check(game, dir, target.as_ref(), room, way, free)
                     },
                 ]
             } else {
@@ -170,15 +200,15 @@ fn look_by(
     // The immediate way chosen on a drive that does not take it: no run begins there that
     // way, however much room there is. That is a line of its own, and takes nothing from
     // the line for the room.
-    if let Some(dir) = game_dir.filter(|_| way.chosen && !way.half_patched)
-        && let Some(refused) = drive_refuses(&storage::look(dir, None), way)
+    if let Some(volume) = volume.as_ref().filter(|_| way.chosen && !way.half_patched)
+        && let Some(refused) = drive_refuses(volume, way)
     {
         checks.push(Check::of(game, CheckKind::Way, "", vec![refused]));
     }
     if let Some(problem) = &unreadable {
         checks.push(Check::failed(CheckKind::Recovery, describe_problem(problem), sentence(game, problem)));
     } else if let Some(said) = not_restored {
-        checks.push(Check::failed(CheckKind::Recovery, "실패", said));
+        checks.push(Check::failed(CheckKind::Recovery, "복구 실패", said));
     }
     let leftover = if running { None } else { install_dir.as_deref().and_then(leftover_bytes).map(size_label) };
     let (resume_address, resume_percent) = match left {
@@ -190,6 +220,8 @@ fn look_by(
     Status {
         install_dir: install_dir.map(|dir| dir.display().to_string()),
         version,
+        known_at,
+        last_patch,
         next_address,
         custom_dir: chosen_dir(site).is_some(),
         leftover,
@@ -203,6 +235,7 @@ fn look_by(
         unread_patch: unread_patch.map(|file| file.display().to_string()),
         by_press_only,
         room: room_needed,
+        immediate_fits,
     }
 }
 
@@ -331,6 +364,19 @@ fn short_of_room(letter: &str, free: u64, room: Room, way: Way) -> Vec<Problem> 
     vec![Problem::NotEnoughSpace { volume: letter.to_owned(), needed, available: free }]
 }
 
+/// What a run the immediate way asks the drive to have free, with `free`, what the drive has
+/// free, where that way has the room the usual way is short of: the usual way is chosen
+/// (`way`), and the drive has less than it asks for of `room` and at least what the immediate
+/// way asks for. Whether the drive takes the immediate way at all is asked of
+/// `takes_immediate` last, and only then. A folder that a run left partly new goes the
+/// immediate way already.
+fn fits_immediate_only(free: u64, room: Room, way: Way, takes_immediate: impl FnOnce() -> bool) -> Option<(u64, u64)> {
+    let (usual, immediate) = (Way { chosen: false, half_patched: false }, Way { chosen: true, half_patched: false });
+    let short = way == usual && !short_of_room("", free, room, usual).is_empty();
+    let fits = short_of_room("", free, room, immediate).is_empty();
+    (short && fits && takes_immediate()).then_some((room.immediate, free))
+}
+
 /// The patch file a run of `target` in `dir` applies, when all of it is on this PC: in
 /// the place a run keeps it while it is at it.
 fn patch_on_pc(dir: &Path, target: &Target) -> Option<PathBuf> {
@@ -382,6 +428,13 @@ pub(crate) fn read_patch(site: &Site, file: &Path) {
     }
 }
 
+/// Keeps what a run read of the patch file `file` for the looks, as [`read_patch`] keeps
+/// what it reads: the file is not read again for it.
+pub(crate) fn read_by_run(site: &Site, file: &Path, plan: plan::Plan) {
+    let len = std::fs::metadata(file).map_or(0, |meta| meta.len());
+    site.read.lock().unwrap().read = Some((file.to_path_buf(), len, Some(plan)));
+}
+
 /// Compares free space with what is known to be needed so far, by the way of patching the
 /// run goes (`way`).
 ///
@@ -389,9 +442,17 @@ pub(crate) fn read_patch(site: &Site, file: &Path) {
 /// download fits. Once it is here and has been read, `room` is what a run of it asks for
 /// either way, and the line says whether the drive has that: the figure of the way that is
 /// chosen, so that choosing the other way changes the line. The run works the same out
-/// again, before anything is built.
-fn space_check(game: &str, dir: &Path, target: Option<&Target>, room: Option<Room>, way: Way) -> Check {
-    let Ok(free) = preflight::free_space(dir) else {
+/// again, before anything is built. `free` is what the drive has free, where that could be
+/// read.
+fn space_check(
+    game: &str,
+    dir: &Path,
+    target: Option<&Target>,
+    room: Option<Room>,
+    way: Way,
+    free: Option<u64>,
+) -> Check {
+    let Some(free) = free else {
         return Check::failed(CheckKind::Space, "확인 불가", "디스크 여유 공간을 확인할 수 없습니다.");
     };
     if let Some(room) = room {
@@ -411,10 +472,6 @@ fn space_check(game: &str, dir: &Path, target: Option<&Target>, room: Option<Roo
     };
     Check::of(game, CheckKind::Space, gib(free), short)
 }
-
-/// What is said to whoever asks for the folder to be changed, or for what a run left in it to
-/// be removed, while the site's run is at work there.
-const RUN_AT_WORK: &str = "패치가 진행 중입니다.";
 
 /// Lets the user pick the install folder of the client the page calls `server`, and uses
 /// the folder they pick. Nothing changes when they pick none.

@@ -262,6 +262,10 @@ pub(crate) struct Site {
     pub(crate) measure: Mutex<Option<Measure>>,
     /// The measurement of the last run that finished, as the text [`run_report`](crate::measure::run_report) hands out.
     pub(crate) report: Mutex<Option<String>>,
+    /// The text of the run that last ended, where it failed or was turned down once it had
+    /// begun, with the number of its failure, as [`failure_report`](crate::failed::failure_report)
+    /// hands it out.
+    pub(crate) failed: Mutex<Option<(u64, String)>>,
     /// The address the user gave that waits for their yes: it is Nexon's, and not among
     /// this client's own patch files. See
     /// [`confirm_patch_address`](crate::patching::confirm_patch_address).
@@ -300,6 +304,7 @@ impl Site {
             check_failure: Mutex::default(),
             measure: Mutex::default(),
             report: Mutex::default(),
+            failed: Mutex::default(),
             asked_about: Mutex::default(),
             diagnosis: Mutex::default(),
         }
@@ -367,6 +372,13 @@ impl Site {
     /// Address of a minor patch file; see [`Client::minor_patch_url`].
     pub(crate) fn minor_patch_url(&self, version: u32, from: u32, to: u32) -> String {
         self.stand_ins.patch_address(self.client, self.client.minor_patch_url(version, from, to))
+    }
+
+    /// Whether the client's patch files come from somewhere that stands in for Nexon's
+    /// patch server, as in a session against a made-up world. What such files say of the
+    /// game's files is nothing Nexon said.
+    pub(crate) fn patch_files_stood_in(&self) -> bool {
+        self.stand_ins.for_patch_files()
     }
 
     /// The folder the Nexon installer registered for the client; see
@@ -538,6 +550,18 @@ impl Target {
     }
 }
 
+/// The last run of this app that finished applying a patch to an install folder, as the
+/// screen says it: on the line of the installed version, after it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct LastPatch {
+    /// The version the patch led to, as the version lines write one. Nothing where that is
+    /// not known. On the screen, nothing where it is the version the line says already, and
+    /// a patch of which it is not known is not said at all.
+    pub(crate) version: Option<String>,
+    /// When the run finished, in milliseconds since 1970.
+    pub(crate) at: u64,
+}
+
 /// What a look at the install folder finds: the folder, the checks made before a patch may
 /// start there, and what an unfinished run left.
 #[derive(Clone)]
@@ -545,6 +569,17 @@ pub(crate) struct Status {
     pub(crate) install_dir: Option<String>,
     /// Installed version, such as `Ver 1.2.421`, when it is known.
     pub(crate) version: Option<String>,
+    /// The main version and minor of [`Status::version`], where that is no guess: this app
+    /// patched the folder to that version, or proved it from the folder's files, and the
+    /// files are as they were then. Where only the main version is known, the minor is the
+    /// first, as the version shown has it. The diagnosis is told it; see
+    /// [`crate::diagnosis`].
+    pub(crate) known_at: Option<(u32, u32)>,
+    /// The last run of this app that finished applying a patch to the folder, for as long as
+    /// the folder is as it left it; see [`crate::records::last_patch`]. Nothing is said of it
+    /// where nothing is said of the folder's version: a folder that is no game folder, or
+    /// one that a run left partly new or that is still to be put back.
+    pub(crate) last_patch: Option<LastPatch>,
     /// Where the patch from that version to the next one would be published. It is what the
     /// user is given to begin from when they state an address themselves and the app has
     /// found no patch.
@@ -553,7 +588,7 @@ pub(crate) struct Status {
     pub(crate) checks: Vec<Check>,
     /// The folder was picked by the user instead of found automatically.
     pub(crate) custom_dir: bool,
-    /// Size of what a paused or interrupted run left in the install folder, such as `12.3 GB`.
+    /// Size of what a paused or interrupted run left in the install folder, such as `12.3GB`.
     pub(crate) leftover: Option<String>,
     /// An earlier run was paused or interrupted and can be continued.
     pub(crate) resumable: bool,
@@ -585,6 +620,12 @@ pub(crate) struct Status {
     /// usual way and the immediate way: known once all of the patch file is on this PC and
     /// what it does has been read. The diagnosis is told it; see [`crate::diagnosis`].
     pub(crate) room: Option<(u64, u64)>,
+    /// What a run the immediate way asks the drive to have free, and what the drive has free,
+    /// in bytes, where that way has the room the usual way is short of: the usual way is
+    /// chosen, the drive has less free than it asks for and at least what the immediate way
+    /// asks for, and it is a drive that takes the immediate way. A run the usual way that was
+    /// turned down for room alone is offered that way in its place; see [`crate::shown`].
+    pub(crate) immediate_fits: Option<(u64, u64)>,
 }
 
 impl Status {
@@ -902,7 +943,7 @@ mod tests {
 
         // A folder whose game program lies where an apply that was cut off moved it aside:
         // no game folder as it stands, and a check says that it is being put back.
-        let cut_off = Check::failed(CheckKind::Recovery, "실패", "이전 패치를 복구하지 못했습니다.");
+        let cut_off = Check::failed(CheckKind::Recovery, "복구 실패", "이전 패치를 복구하지 못했습니다.");
         let waiting = status(Some(r"C:\Games\Maple"), vec![no_game, cut_off]);
         assert!(!waiting.game_folder() && waiting.askable());
     }

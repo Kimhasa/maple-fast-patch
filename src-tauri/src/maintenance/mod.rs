@@ -1,5 +1,6 @@
-//! The watch on the game's maintenance: the server status on the screen, and the word that
-//! a maintenance has begun, has been extended or is over.
+//! The watch on the game's maintenance: the server status on the screen with Nexon's notice
+//! of the maintenance, and the word that a maintenance has begun, has been extended or is
+//! over.
 
 #[cfg(test)]
 mod tests;
@@ -10,7 +11,8 @@ use std::time::{Duration, Instant};
 use mfp_engine::download;
 use mfp_kms::notice;
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 
 use crate::clock::{Clock, pc_now};
 use crate::state::{Patcher, Site};
@@ -27,8 +29,16 @@ pub(crate) struct Lamp {
     /// When the maintenance underway is planned to end, as a clock shows it: `10:00`. Left
     /// out once that time has passed and the maintenance goes on.
     until: Option<String>,
+    /// When the next maintenance that is announced is planned to begin, written as `until`
+    /// is: `04:00`, and on another day with its date. Only while none is underway, and only
+    /// where the board has its notice.
+    starts: Option<String>,
+    /// A maintenance is announced or underway, and the page offers its notice; see
+    /// [`open_notice`].
+    notice: bool,
     /// The game is within one of its operating periods. The test world has times when it
-    /// is not: it is closed altogether then, and that is all there is to say of it.
+    /// is not: it is closed altogether then, and nothing else is said of it but the notice
+    /// of a maintenance underway.
     season: bool,
 }
 
@@ -44,26 +54,63 @@ pub(crate) struct Told {
     pub(crate) open: Option<bool>,
     /// Whether a maintenance is underway, which is when a patch comes out.
     pub(crate) underway: Option<bool>,
+    /// The number on the client's board of the notice of the maintenance the lamp offers a
+    /// notice of, where the board has one of it.
+    pub(crate) notice: Option<u32>,
 }
 
 impl Told {
-    /// What is known at `now`, going by a reading of what Nexon last said. `in_season` is
-    /// what the client's board says of its operating periods, and `seen_into` whether
-    /// Nexon's service lists this client's maintenance.
+    /// What is known at `now`, going by a reading of what Nexon last said: the service
+    /// (`planned`) and the client's board (`notices`). `in_season` is what the board says
+    /// of its operating periods, and `seen_into` whether Nexon's service lists this
+    /// client's maintenance.
     ///
     /// That a game can be played is only said where it can be seen: of a client the service
-    /// does not list, the page is shown nothing while nothing is known to be in the way.
-    fn at(reading: &notice::Reading, now: notice::Minutes, in_season: bool, seen_into: bool) -> Told {
+    /// does not list, the page is shown nothing while nothing is known to be in the way, and
+    /// nothing of a maintenance that is only announced either.
+    ///
+    /// The lamp offers the notice of the maintenance underway, and while none is, of the
+    /// next one that is announced, where the board has its notice. Between two operating
+    /// periods it offers only the notice of a maintenance underway.
+    fn at(
+        reading: &notice::Reading,
+        planned: &[notice::Planned],
+        notices: &[notice::Notice],
+        now: notice::Minutes,
+        in_season: bool,
+        seen_into: bool,
+    ) -> Told {
         let underway = reading.underway.as_ref();
+        // A maintenance that is only announced is shown with its notice on the board, and not
+        // without one: the board itself is opened only for one underway.
+        let next = notice::next_start(planned, notices, now)
+            .map(|begins| next_hours(planned, begins))
+            .filter(|&hours| notice_of(notices, hours, now).is_some());
         let lamp = match underway {
-            _ if !in_season => Some(Lamp { open: false, extended: false, until: None, season: false }),
+            _ if !in_season => Some(Lamp {
+                open: false,
+                extended: false,
+                until: None,
+                starts: None,
+                notice: underway.is_some(),
+                season: false,
+            }),
             Some(closed) => Some(Lamp {
                 open: false,
                 extended: closed.extended,
                 until: (closed.ends > now).then(|| notice::shown(closed.ends, now)),
+                starts: None,
+                notice: true,
                 season: true,
             }),
-            None => seen_into.then_some(Lamp { open: true, extended: false, until: None, season: true }),
+            None => seen_into.then(|| Lamp {
+                open: true,
+                extended: false,
+                until: None,
+                starts: next.map(|(begins, _)| notice::shown(begins, now)),
+                notice: next.is_some(),
+                season: true,
+            }),
         };
         // That the game can be played is known only where it can be seen. That it cannot
         // is known of any client: its board says so.
@@ -72,7 +119,10 @@ impl Told {
             (true, false) => None,
             (false, _) => Some(false),
         };
-        Told { lamp, open, underway: Some(underway.is_some()) }
+        let offered = lamp.as_ref().is_some_and(|lamp| lamp.notice);
+        let hours = underway.map(|closed| (closed.begins, closed.ends)).or(next).filter(|_| offered);
+        let notice = hours.and_then(|hours| notice_of(notices, hours, now));
+        Told { lamp, open, underway: Some(underway.is_some()), notice }
     }
 
     /// Whether a maintenance has begun since `before` was known: none was underway then,
@@ -101,6 +151,52 @@ type Hours = (notice::Minutes, notice::Minutes);
 /// start a few minutes apart. The next maintenance begins after this one's hours.
 fn same(one: Hours, other: Hours) -> bool {
     one.0 < other.1 && other.0 < one.1
+}
+
+/// The hours of the next maintenance, which is announced to begin at `begins`: as the
+/// service lists them, where it lists that one. One that only the board knows of is held to
+/// that minute, which is the start its notice states.
+fn next_hours(planned: &[notice::Planned], begins: notice::Minutes) -> Hours {
+    let listed = planned.iter().find(|planned| planned.begins == begins);
+    listed.map_or((begins, begins + 1), |planned| (planned.begins, planned.ends))
+}
+
+/// Which of `notices` is the notice of the maintenance of `hours`, by its number on the
+/// board: the newest one of a maintenance that closes the game for hours that overlap
+/// those. Of one the board has no notice of, none.
+fn notice_of(notices: &[notice::Notice], hours: Hours, now: notice::Minutes) -> Option<u32> {
+    let of_it = |notice: &&notice::Notice| notice.closes_game() && notice.window(now).is_some_and(|of| same(of, hours));
+    notices.iter().find(of_it).map(|notice| notice.id)
+}
+
+/// The address of a notice on the board of `sources`, `id` being its number there, and of
+/// the board itself without one. It begins with the board's own address, which is fixed in
+/// the app: of what is read from the board only the number goes into it, and that is all
+/// figures.
+fn notice_page(sources: &notice::Sources, id: Option<u32>) -> String {
+    match id {
+        Some(id) => format!("{}/{id}", sources.board_url),
+        None => sources.board_url.to_owned(),
+    }
+}
+
+/// Opens Nexon's notice of the maintenance the lamp of `server` offers one of: the notice
+/// itself, where the board has one of that maintenance, and the client's board of notices
+/// where it has none. Neither is a stand-in's: the board is Nexon's own.
+///
+/// Where it could not be opened, nothing is said: the one sentence the app has for a page
+/// that did not open is about the page a download is on. The log says so.
+#[tauri::command]
+pub(crate) fn open_notice(app: AppHandle, patcher: State<Patcher>, server: String) {
+    let Some(site) = patcher.site_named(&server) else { return };
+    if app.opener().open_url(notice_address(site), None::<&str>).is_err() {
+        site.log("could not open the maintenance notice");
+    }
+}
+
+/// The address the lamp of `site` opens for the notice it offers; see [`open_notice`].
+fn notice_address(site: &Site) -> String {
+    notice_page(site.client.maintenance(), site.told.lock().unwrap().notice)
 }
 
 /// Where the watch stands with the maintenance of a client's game, from one look to the
@@ -715,7 +811,7 @@ fn hold_against_clock(app: &AppHandle, site: &Site, following: &mut Following, h
     following.watch.site_block(following.blocking.block);
     let reading = following.watch.read_as_of(planned, notices, seconds, listed);
     let in_season = !board.is_some_and(|board| board.out_of_season);
-    let told = Told::at(&reading, now, in_season, site.inspection().is_some());
+    let told = Told::at(&reading, planned, notices, now, in_season, site.inspection().is_some());
     let before = std::mem::replace(&mut *site.told.lock().unwrap(), told.clone());
     // A patch comes out during a maintenance. Whether this version of the app may still
     // patch is asked anew as one begins; see `watch_updates`.
@@ -723,13 +819,17 @@ fn hold_against_clock(app: &AppHandle, site: &Site, following: &mut Following, h
         app.state::<Patcher>().update_due.store(true, Ordering::SeqCst);
     }
     if before != told {
-        match &reading.underway {
-            _ if !in_season => site.log("closed between two operating periods"),
-            Some(closed) => {
+        // Which notice the lamp opens, where the board has one of the maintenance.
+        let noticed = told.notice.map(|id| format!(", notice {id}")).unwrap_or_default();
+        let starts = told.lamp.as_ref().and_then(|lamp| lamp.starts.as_deref());
+        match (&reading.underway, starts) {
+            _ if !in_season => site.log(&format!("closed between two operating periods{noticed}")),
+            (Some(closed), _) => {
                 let until = notice::clock(closed.ends);
-                site.log(&format!("maintenance underway until {until}: {}", closed.title));
+                site.log(&format!("maintenance underway until {until}: {}{noticed}", closed.title));
             }
-            None => site.log("no maintenance underway"),
+            (None, Some(starts)) => site.log(&format!("no maintenance underway, the next begins at {starts}{noticed}")),
+            (None, None) => site.log("no maintenance underway"),
         }
         // The desk shows the lamp, and asks the server by what it says.
         site.wake_desk();

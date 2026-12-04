@@ -5,9 +5,11 @@ mod address;
 mod clock;
 mod desk;
 mod diagnosis;
+mod failed;
 mod flow;
 mod game;
 mod harness;
+mod known;
 mod launcher;
 mod log;
 #[cfg(test)]
@@ -200,6 +202,7 @@ pub fn run() {
             desk::check_again,
             desk::dismiss_run,
             patching::start_patch,
+            patching::start_immediate,
             patching::start_patch_at,
             patching::confirm_patch_address,
             patching::stop_patch,
@@ -216,7 +219,9 @@ pub fn run() {
             diagnosis::stop_file_check,
             update::open_bug_report_page,
             measure::run_report,
+            failed::failure_report,
             update::open_release_page,
+            maintenance::open_notice,
             window::page_drawn,
             window::answer_close
         ])

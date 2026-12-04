@@ -4,13 +4,14 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::flow::{Decision, Flow, RefusalKind, World, decide, pick};
+use crate::flow::{Decision, Flow, Progress, RefusalKind, RunEnd, World, decide, pick};
 use crate::harness::StandIns;
-use crate::made::Registered;
+use crate::made::{Registered, patch_found_in};
 use crate::offer::{CheckEnd, Checked};
-use crate::records::{record_minor, record_version, version_proven};
+use crate::records::{Patched, record_minor, record_patched, record_version, version_proven};
 use crate::scratch::Scratch;
-use crate::state::{Availability, Found};
+use crate::shown::ButtonKind;
+use crate::state::{Availability, Found, LastPatch, Step};
 
 /// A site of `client` whose user has picked a folder that holds the program `program`
 /// and the game's data folder.
@@ -103,6 +104,83 @@ fn a_test_folder_is_the_users_to_patch_until_this_app_has_patched_it_once() {
     let scratch = Scratch::new("first-press-live");
     let (site, _) = picked(&mfp_kms::LIVE, mfp_kms::LIVE.game_program, &scratch);
     assert!(!look(&site, false, false).by_press_only);
+}
+
+/// The look says what the last run of this app that finished in the folder patched it to,
+/// and when, for the folder as that run left it. Each client has its own.
+#[test]
+fn the_look_says_what_this_app_last_patched_the_folder_to_and_when() {
+    let scratch = Scratch::new("last-patch-look");
+    let (site, install) = picked(&mfp_kms::LIVE, mfp_kms::LIVE.game_program, &scratch);
+    record_version(&site, &install, 421);
+    assert_eq!(look(&site, false, false).last_patch, None);
+
+    let at = 1_795_000_000;
+    record_patched(&site, &install, Patched { to: Some((421, Some(4))), at });
+    let minor = LastPatch { version: Some("Ver 1.2.421 마이너버전(4)".to_owned()), at: at * 1000 };
+    assert_eq!(look(&site, false, false).last_patch, Some(minor));
+    // A patch at an address the user gave, of which nobody knows where it leads.
+    record_patched(&site, &install, Patched { to: None, at });
+    assert_eq!(look(&site, false, false).last_patch, Some(LastPatch { version: None, at: at * 1000 }));
+
+    // The game was patched by something else since.
+    std::fs::write(install.join(mfp_kms::LIVE.game_program), b"the game, patched by the launcher").unwrap();
+    assert_eq!(look(&site, false, false).last_patch, None);
+
+    let scratch = Scratch::new("last-patch-look-test");
+    let (test, install) = picked(&mfp_kms::TEST, mfp_kms::TEST.game_program, &scratch);
+    record_patched(&test, &install, Patched { to: Some((1208, None)), at });
+    let main = LastPatch { version: Some("Ver 1.2.208".to_owned()), at: at * 1000 };
+    assert_eq!(look(&test, false, false).last_patch, Some(main));
+}
+
+/// What this app last patched the folder to is said only of a whole folder. Not of one whose
+/// apply was cut off and is still to be put back, nor of one whose record of that apply cannot
+/// be read, nor of one a run left partly new: each may be a mix of two versions while the game
+/// program is still the one the last run left. Once the folder is whole again it is said again.
+#[test]
+fn the_last_patch_is_said_only_of_a_whole_folder() {
+    let at = 1_795_000_000;
+    let patched = Patched { to: Some((900, None)), at };
+    let said = Some(LastPatch { version: Some("Ver 1.2.900".to_owned()), at: at * 1000 });
+
+    // An apply was cut off; what it moved aside is there, so the folder is to be put back.
+    let (_scratch, install, site) = cut_off_folder("last-patch-whole-cut-off");
+    record_patched(&site, &install, patched);
+    let aside = stage::Dirs::new(&install).aside().join("1").join("Data");
+    std::fs::create_dir_all(&aside).unwrap();
+    std::fs::write(aside.join("Base.wz"), b"base of 1.2.900").unwrap();
+    std::fs::write(install.join("Data").join("Base.wz"), b"base of 1.2.901").unwrap();
+    let status = look(&site, false, false);
+    assert!(status.putting_back);
+    assert_eq!(status.last_patch, None);
+    put_back(&site, &install);
+    assert_eq!(look(&site, false, false).last_patch, said);
+
+    // The record of the apply cannot be read, and the folder cannot be put back.
+    let (_scratch, install, site) = cut_off_folder("last-patch-whole-unreadable");
+    record_patched(&site, &install, patched);
+    std::fs::write(stage::Dirs::new(&install).work().join("cannot-restore"), "not the file the patch was made for")
+        .unwrap();
+    let status = look(&site, false, false);
+    assert!(status.unreadable_journal);
+    assert_eq!(status.last_patch, None);
+    mfp_engine::run::discard_work_as_it_is(&install).unwrap();
+    assert_eq!(look(&site, false, false).last_patch, said);
+
+    // A run in the immediate way left the folder partly new, and MapleStory.exe untouched.
+    let scratch = Scratch::new("last-patch-whole-half-patched");
+    let (site, install) = picked(&mfp_kms::LIVE, mfp_kms::LIVE.game_program, &scratch);
+    record_version(&site, &install, 421);
+    record_patched(&site, &install, Patched { to: Some((421, Some(4))), at });
+    let marker = stage::Dirs::new(&install).half_patched();
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, "00421to00422.patch").unwrap();
+    let status = look(&site, false, false);
+    assert!(status.half_patched && status.version.is_none());
+    assert_eq!(status.last_patch, None);
+    mfp_engine::run::discard_work(&install).unwrap();
+    assert_eq!(look(&site, false, false).last_patch.map(|last| last.at), Some(at * 1000));
 }
 
 /// What the registry says of the registered install is shown as its version, as it
@@ -217,7 +295,41 @@ fn the_room_a_run_needs_is_that_of_the_way_it_goes() {
     assert!(short_of_room("C:", 0, Room { safe: 0, immediate: 0 }, SAFE).is_empty());
     // The line says it as a run that is turned down for it does.
     let said = sentence("메이플스토리", &short_of_room("C:", 20 * GB, room, SAFE)[0]);
-    assert_eq!(said, "디스크 공간이 부족합니다.\nC: 여유 공간을 40.0 GB 이상 확보해 주세요. (현재 20.0 GB)");
+    assert_eq!(said, "디스크 공간이 부족합니다.\nC: 드라이브의 여유 공간을 40.0GB 이상 확보해 주세요(현재 20.0GB).");
+}
+
+/// Where the usual way is chosen and the drive is short of the room it asks for, the
+/// immediate way has that room when the drive has what it asks for and takes it. Whether the
+/// drive takes it is asked last, and only then.
+#[test]
+fn the_immediate_way_has_the_room_the_usual_way_is_short_of_only_on_a_drive_that_takes_it() {
+    const GB: u64 = 1 << 30;
+    let room = Room { safe: 40 * GB, immediate: 12 * GB };
+    let fits = |free: u64, way: Way, ntfs: bool| fits_immediate_only(free, room, way, || ntfs);
+    // What the immediate way asks for, with what the drive has free, and exactly that is
+    // enough.
+    assert_eq!(fits(20 * GB, SAFE, true), Some((12 * GB, 20 * GB)));
+    assert_eq!(fits(12 * GB, SAFE, true), Some((12 * GB, 12 * GB)));
+    // Not on a drive that does not take it, and not where it is short of room as well.
+    assert_eq!(fits(20 * GB, SAFE, false), None);
+    assert_eq!(fits(12 * GB - 1, SAFE, true), None);
+    // Room for the usual way: it is short of nothing.
+    assert_eq!(fits(40 * GB, SAFE, true), None);
+    // The immediate way is chosen already, or the folder goes that way already: a run left
+    // it partly new.
+    for way in [IMMEDIATE, PINNED, Way { chosen: true, half_patched: true }] {
+        assert_eq!(fits(20 * GB, way, true), None, "{way:?}");
+    }
+    // The drive is not asked where anything else does not hold.
+    let not_asked = || -> bool { panic!("the drive was asked") };
+    for (free, way) in [(40 * GB, SAFE), (5 * GB, SAFE), (20 * GB, IMMEDIATE), (20 * GB, PINNED)] {
+        assert_eq!(fits_immediate_only(free, room, way, not_asked), None, "{free} {way:?}");
+    }
+
+    // The main patch of the rehearsal, 1.2.420 to 1.2.421, on a drive with 4,295 MB free:
+    // the usual way asks for 35,330 MB, the immediate way for 4,294 MB, and went through.
+    let rehearsed = Room { safe: 37_046_832_669, immediate: 4_503_574_237 };
+    assert_eq!(fits_immediate_only(4_503_633_920, rehearsed, SAFE, || true), Some((4_503_574_237, 4_503_633_920)));
 }
 
 #[test]
@@ -245,31 +357,59 @@ fn the_immediate_way_is_not_begun_on_a_drive_that_is_not_ntfs_and_the_safe_way_i
     }
 }
 
+/// What the drive of a stand-in look has free: 20 GB.
+const FREE: u64 = 20 << 30;
+
+/// A drive with [`FREE`] free, of the file system `file_system`, for [`look_by`].
+fn stand_in_drive(file_system: &'static str) -> impl Fn(&Path) -> (Option<u64>, Volume) {
+    move |_| (Some(FREE), Volume { file_system: file_system.to_owned(), seek_ms: None, slow: false })
+}
+
+/// The line for the room, of what a look found.
+fn room_line(status: &Status) -> Check {
+    status.checks.iter().find(|check| check.kind == CheckKind::Space).cloned().expect("the line for the room")
+}
+
+/// What a run of the patch file that is read asks for, as [`look_by`] is told it: the safe way
+/// more than any drive has, the immediate way next to nothing.
+fn read(_: &Site, _: &Path, _: &Path) -> Option<Room> {
+    Some(Room { safe: u64::MAX, immediate: 1 })
+}
+
+/// The world as it is on a quiet day, with patches applied without being asked.
+fn world(now: Instant) -> World {
+    World {
+        auto_patch: true,
+        auto_start: false,
+        outdated: false,
+        run_at_work: false,
+        open: Some(true),
+        sees_open: true,
+        checking_files: false,
+        update_asked: true,
+        now,
+    }
+}
+
+/// A flow that has taken in `status` and the answer of a check that found `target`.
+fn told(status: Status, target: &Target, now: Instant) -> Flow {
+    let mut flow = Flow::new(now);
+    flow.take_look(status, now);
+    let answer = Availability { target: Some(target.clone()), latest: Some("Ver 1.2.422".to_owned()), error: None };
+    let epoch = flow.folder_epoch;
+    assert!(flow.take_answer(epoch, Checked { answer, end: CheckEnd::Answered }, Some(true), now, 0, &|_| 0));
+    flow
+}
+
 /// A patch whose file is on the PC: paused after its download, or turned down for
 /// room. What its run needs is on the line for the room, by the way that is chosen,
 /// and choosing the other way changes the line, the start and what starts by itself.
+/// Where the usual way is chosen, the look says that the immediate way has the room it is
+/// short of, on a drive that takes that way.
 #[test]
 fn the_line_for_the_room_and_every_start_go_by_the_way_that_is_chosen() {
     let scratch = Scratch::new("room-by-way");
-    let install = scratch.0.join("game");
-    std::fs::create_dir_all(install.join("Data")).unwrap();
-    std::fs::write(install.join(mfp_kms::LIVE.game_program), b"the game").unwrap();
-    let site = Site::of(&mfp_kms::LIVE, scratch.0.join("data"), StandIns::default(), Registered::at(&install, 900));
-    let target = Target { size: 1000, ..crate::made::target("Ver 1.2.422") };
-    *site.found.lock().unwrap() = Some(Found {
-        install: install.clone(),
-        mark: None,
-        version: 421,
-        main: true,
-        newest_minor: 1,
-        newest: None,
-        target: Some(target.clone()),
-        latest: "Ver 1.2.422".to_owned(),
-        error: None,
-    });
-    let room_line = |status: &Status| {
-        status.checks.iter().find(|check| check.kind == CheckKind::Space).cloned().expect("the line for the room")
-    };
+    let (site, _, target, dest) = patch_found_in(&scratch);
 
     // Before the patch file is here, nothing knows what a run needs: the download has
     // to fit, whichever way is chosen.
@@ -280,7 +420,6 @@ fn the_line_for_the_room_and_every_start_go_by_the_way_that_is_chosen() {
 
     // All of it is here. What it does is to be read, once, and until then the line is
     // as it was.
-    let dest = stage::Dirs::new(&install).download().join(&target.file_name);
     std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
     std::fs::write(&dest, vec![0u8; 1000]).unwrap();
     let status = look(&site, false, false);
@@ -293,35 +432,24 @@ fn the_line_for_the_room_and_every_start_go_by_the_way_that_is_chosen() {
     let status = look(&site, false, false);
     assert!(room_line(&status).ok && status.unread_patch.is_none());
 
-    // Read: the safe way needs more than any drive has, the immediate way next to nothing.
-    let read = |_: &Site, _: &Path, _: &Path| Some(Room { safe: u64::MAX, immediate: 1 });
+    // Read, on an NTFS drive with 20 GB free.
     let now = Instant::now();
-    let world = World {
-        auto_patch: true,
-        auto_start: false,
-        outdated: false,
-        run_at_work: false,
-        open: Some(true),
-        sees_open: true,
-        checking_files: false,
-        update_asked: true,
-        now,
-    };
     // What the app starts by itself with that on the screen, and what a press does.
     let starts = |status: Status| {
-        let mut flow = Flow::new(now);
-        flow.take_look(status, now);
-        let answer = Availability { target: Some(target.clone()), latest: Some("Ver 1.2.422".to_owned()), error: None };
-        let epoch = flow.folder_epoch;
-        assert!(flow.take_answer(epoch, Checked { answer, end: CheckEnd::Answered }, Some(true), now, 0, &|_| 0));
-        let facts = flow.facts(&world);
+        let flow = told(status, &target, now);
+        let facts = flow.facts(&world(now));
         (decide(&facts), pick(&facts, None, None).map(|_| ()).map_err(|refusal| (refusal.kind, refusal.messages)))
     };
+    let ntfs = stand_in_drive("NTFS");
     for (chosen, enough) in [(false, false), (true, true), (false, false), (true, true)] {
-        let status = look_by(&site, false, chosen, &read);
+        let status = look_by(&site, false, chosen, &read, &ntfs);
         let line = room_line(&status);
         assert_eq!((line.ok, status.blocked()), (enough, !enough), "{chosen}");
         assert!(status.unread_patch.is_none());
+        // The immediate way has the room the usual way is short of: what it asks for, with
+        // what the drive has free. Where it is chosen already, it is short of nothing.
+        let fits = if chosen { None } else { Some((1, FREE)) };
+        assert_eq!(status.immediate_fits, fits, "{chosen}");
         let (by_itself, pressed) = starts(status);
         if enough {
             assert_eq!((by_itself, pressed), (Decision::StartPatch, Ok(())));
@@ -329,6 +457,84 @@ fn the_line_for_the_room_and_every_start_go_by_the_way_that_is_chosen() {
             assert!(line.message.starts_with("디스크 공간이 부족합니다.\n"), "{}", line.message);
             assert_eq!((by_itself, pressed), (Decision::Nothing, Err((RefusalKind::Blocked, vec![line.message]))));
         }
+    }
+
+    // A drive that does not take the immediate way: the usual way is short of room there all
+    // the same, and nothing else has it. The immediate way chosen there is turned down for
+    // the drive, on the line of the choice.
+    let exfat = stand_in_drive("exFAT");
+    let usual = look_by(&site, false, false, &read, &exfat);
+    assert_eq!((room_line(&usual).ok, usual.immediate_fits), (false, None));
+    let chosen = look_by(&site, false, true, &read, &exfat);
+    assert_eq!(chosen.immediate_fits, None);
+    assert!(chosen.checks.iter().any(|check| check.kind == CheckKind::Way && !check.ok));
+}
+
+/// The look a run that went the usual way and was turned down for room alone ends on, where
+/// the drive takes the immediate way and has the room it asks for: the screen of that run
+/// offers that way, with what it asks for, and its button takes it. On a drive that does not
+/// take it, the screen offers 다시 시도.
+#[test]
+fn a_run_turned_down_for_room_alone_is_offered_the_immediate_way_by_the_look_after_it() {
+    let scratch = Scratch::new("offer-by-look");
+    let (site, _, target, dest) = patch_found_in(&scratch);
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, vec![0u8; 1000]).unwrap();
+    let now = Instant::now();
+    let said = Progress {
+        percent: 40.0,
+        step: Some(Step::VerifyInstall),
+        status: "게임 파일 검사 중",
+        done: 1,
+        total: 8,
+        worked: 1,
+        activity: "검사 중: Map001.wz".to_owned(),
+        file: None,
+    };
+    let no_room = "디스크 공간이 부족합니다.\nC: 드라이브의 여유 공간을 34.6GB 이상 확보해 주세요(현재 20.0GB).";
+    for (file_system, offered, button) in
+        [("NTFS", Some("즉시 패치 필요 공간: 0.1GB"), ButtonKind::Immediate), ("exFAT", None, ButtonKind::Retry)]
+    {
+        // The run began on a look that did not know yet what it needs.
+        let drive = stand_in_drive(file_system);
+        let mut flow = told(look_by(&site, false, false, &|_, _, _| None, &drive), &target, now);
+        let picked = pick(&flow.facts(&world(now)), None, None).expect("a patch to begin");
+        flow.begin(&picked, now);
+        flow.at_work();
+        flow.hear(said.clone(), now);
+        flow.end(RunEnd::Refused { message: no_room.to_owned(), details: Vec::new(), short_of_room: true }, now);
+        flow.take_look(look_by(&site, false, false, &read, &drive), now);
+        flow.decide_offer();
+        let shown = crate::shown::shown(&flow.facts(&world(now)));
+        assert_eq!(shown.immediate_offer.as_deref(), offered, "{file_system}");
+        assert_eq!(shown.button.kind, button, "{file_system}");
+    }
+}
+
+/// What a run read of its patch file is kept for the looks, as what the desk reads of it is:
+/// the file is not read again for that.
+#[test]
+fn what_a_run_read_of_its_patch_file_is_not_read_again() {
+    let scratch = Scratch::new("read-by-run");
+    let (site, _, _, dest) = patch_found_in(&scratch);
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, vec![0u8; 1000]).unwrap();
+    assert_eq!(look(&site, false, false).unread_patch, Some(dest.display().to_string()));
+    read_by_run(&site, &dest, made_up_plan());
+    let kept = site.read.lock().unwrap().read.as_ref().map(|(file, len, plan)| (file.clone(), *len, plan.is_some()));
+    assert_eq!(kept, Some((dest.clone(), 1000, true)));
+    assert_eq!(look(&site, false, false).unread_patch, None);
+    assert_eq!(look_by(&site, false, false, &read, &stand_in_drive("NTFS")).unread_patch, None);
+}
+
+/// What a patch that changes nothing does, as a run of it reads it.
+fn made_up_plan() -> plan::Plan {
+    plan::Plan {
+        layout: plan::Layout::Table,
+        originals: Default::default(),
+        entries: Vec::new(),
+        contents_len: 0,
+        reach: Default::default(),
     }
 }
 
@@ -481,7 +687,7 @@ fn a_folder_that_could_not_be_put_back_says_so_and_is_tried_again_after_a_while(
     assert!(!status.putting_back && !status.unreadable_journal && status.blocked() && !status.resumable);
     assert!(status.version.is_none());
     let recovery = status.checks.iter().find(|check| check.kind == CheckKind::Recovery).expect("the line");
-    assert_eq!((recovery.ok, recovery.detail.as_str()), (false, "실패"));
+    assert_eq!((recovery.ok, recovery.detail.as_str()), (false, "복구 실패"));
     assert_eq!(recovery.message, "이전 패치를 복구하지 못했습니다.");
 
     // However often the folder is looked at meanwhile.

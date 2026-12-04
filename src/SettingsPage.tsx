@@ -1,5 +1,5 @@
 import { type KeyboardEvent, useState } from "react";
-import type { Settings } from "./types";
+import type { PatchAlert, Settings } from "./types";
 import * as patcher from "./patcher";
 
 /**
@@ -24,18 +24,32 @@ const groups: [string, [keyof Settings, string, string][]][] = [
     "알림 및 앱 동작",
     [
       ["maintenanceAlert", "점검 상태 알림", "서버 점검 시작 및 종료 시 알림 발송"],
+      ["patchAlert", "패치 알림", "패치 등록·결과 알림 선택"],
       ["background", "백그라운드 실행", "창 닫기 시 시스템 트레이로 최소화하여 유지"],
     ],
   ],
 ];
 
+/**
+ * The settings that are a choice of more than on and off: what each choice is called, in the
+ * order they stand side by side. Every other setting is a switch.
+ */
+const choices: { patchAlert: [PatchAlert, string][] } = {
+  patchAlert: [
+    ["all", "모두"],
+    ["failures", "실패만"],
+    ["off", "끔"],
+  ],
+};
+const isChoice = (name: keyof Settings): name is keyof typeof choices => name in choices;
+
 /** The group that was open last: the page comes back to it when it is opened again. */
 let lastOpen = 0;
 
 /**
- * The settings: a tab for each group, and a switch for each setting of the group that is
- * open. A switch takes effect when it is flipped, so the page has nothing to confirm and is
- * left like any other.
+ * The settings: a tab for each group, and for each setting of the group that is open a
+ * switch, or the choices it has side by side. Either takes effect when it is pressed, so the
+ * page has nothing to confirm and is left like any other.
  */
 export default function SettingsPage({ settings, inert }: { settings: Settings; inert: boolean }) {
   const [open, setOpen] = useState(lastOpen);
@@ -69,24 +83,46 @@ export default function SettingsPage({ settings, inert }: { settings: Settings; 
         ))}
       </div>
       <section id="tab-panel" role="tabpanel" aria-labelledby={`tab-${open}`}>
-        {groups[open][1].map(([name, label, does]) => (
-          <label className="set" key={name}>
-            <span>
-              {label}
-              <small id={`does-${name}`}>{does}</small>
-            </span>
-            <button
-              className={`switch ${settings[name] ? "on" : ""}`}
-              role="switch"
-              aria-checked={settings[name]}
-              aria-label={label}
-              aria-describedby={`does-${name}`}
-              onClick={() => patcher.setSetting(name, !settings[name])}
-            >
-              <i />
-            </button>
-          </label>
-        ))}
+        {groups[open][1].map(([name, label, does]) =>
+          isChoice(name) ? (
+            // Not a label, as a switch's row is: a press on the name would pick the first choice.
+            <div className="set" key={name}>
+              <span>
+                {label}
+                <small id={`does-${name}`}>{does}</small>
+              </span>
+              <div className="seg" role="radiogroup" aria-label={label} aria-describedby={`does-${name}`}>
+                {choices[name].map(([value, word]) => (
+                  <button
+                    key={value}
+                    role="radio"
+                    aria-checked={settings[name] === value}
+                    onClick={() => patcher.setSetting(name, value)}
+                  >
+                    {word}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <label className="set" key={name}>
+              <span>
+                {label}
+                <small id={`does-${name}`}>{does}</small>
+              </span>
+              <button
+                className={`switch ${settings[name] ? "on" : ""}`}
+                role="switch"
+                aria-checked={settings[name]}
+                aria-label={label}
+                aria-describedby={`does-${name}`}
+                onClick={() => patcher.setSetting(name, !settings[name])}
+              >
+                <i />
+              </button>
+            </label>
+          ),
+        )}
       </section>
     </main>
   );

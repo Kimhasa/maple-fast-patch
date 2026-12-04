@@ -143,14 +143,70 @@ fn written(path: &Path) -> String {
 /// Adds a line to the log.
 pub(crate) fn write_line(log: &mut std::fs::File, text: &str) {
     use std::io::Write;
-    let profile = std::env::var_os("USERPROFILE").map(|folder| folder.to_string_lossy().into_owned());
-    let places = named(&PLACES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    let text = without_places(text, &places, profile.as_deref());
+    let text = scrubbed(text);
     // The line is put together first and handed over in one piece. A run and the rest of
     // the app each have the file open, and a line written in parts could end up with
     // another one in its middle.
     let line = format!("{} {text}\n", local_time());
     let _ = log.write_all(line.as_bytes());
+}
+
+/// `text` as the log writes it, for the log and for anything else that is passed on: one
+/// line, with nothing in it that tells whose PC this is or how its folders are laid out; see
+/// [`without_places`].
+pub(crate) fn scrubbed(text: &str) -> String {
+    let profile = std::env::var_os("USERPROFILE").map(|folder| folder.to_string_lossy().into_owned());
+    let places = named(&PLACES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    without_places(text, &places, profile.as_deref())
+}
+
+/// `text` with every path in it that leads into the folder `dir` written from that folder on:
+/// `write C:\Nexon\Maple\Data\Base.wz` as `write Data\Base.wz`. The folder is known however
+/// its path is written, as [`without_places`] knows a place. Where it stands by itself, with
+/// nothing of a path after it, it is left as it is.
+pub(crate) fn within_folder(text: &str, dir: &Path) -> String {
+    folder_marked(text, dir, "")
+}
+
+/// The path within the folder `dir` that `text` names: what follows the first place where a
+/// path into that folder stands in it, from the folder on, as [`within_folder`] writes it.
+/// `None` where no path into the folder stands there.
+pub(crate) fn path_within(text: &str, dir: &Path) -> Option<String> {
+    let marked = folder_marked(&text.replace(INSIDE, ""), dir, &INSIDE.to_string());
+    let (_, rest) = marked.split_once(INSIDE)?;
+    let path = rest.split(INSIDE).next().unwrap_or_default().trim();
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
+/// Holds the place where a path goes on into a folder, while [`path_within`] looks for it. A
+/// character no text from Windows holds.
+const INSIDE: char = '\u{E000}';
+
+/// `text` with `with` in the place of the folder `dir` and the separator after it, wherever a
+/// path into that folder stands in it.
+fn folder_marked(text: &str, dir: &Path, with: &str) -> String {
+    let dir = written(dir);
+    let mut text = unmarked(text);
+    if dir.is_empty() {
+        return text;
+    }
+    for (spelt, separator) in spellings(&dir).into_iter().zip(["\\\\", "/", "\\"]) {
+        text = replace_where(&text, &format!("{spelt}{separator}"), with, &|_| true);
+    }
+    text
+}
+
+/// `text` without the mark Windows puts in front of the path a folder really has: such a
+/// path is then the path as it is written everywhere else.
+fn unmarked(text: &str) -> String {
+    let mut text = text.to_owned();
+    for (marked, plain) in [(r"\\?\UNC\", r"\\"), (r"\\?\", "")] {
+        for doubled in [true, false] {
+            let spelt = |path: &str| if doubled { path.replace('\\', "\\\\") } else { path.to_owned() };
+            text = replace_where(&text, &spelt(marked), &spelt(plain), &|_| true);
+        }
+    }
+    text
 }
 
 /// A path as it stands in a line: as it is, with every backslash doubled, where the engine
@@ -174,16 +230,9 @@ fn spellings(path: &str) -> [String; 3] {
 /// words of an error, which this app did not write.
 fn without_places(text: &str, places: &[(String, String)], profile: Option<&str>) -> String {
     // One event, one line: a file name from a patch file must not be able to make up lines
-    // of its own.
-    let mut text = text.replace(|c: char| c.is_control(), " ");
-    // Windows gives the path a folder really has with a mark in front of it. Without the
-    // mark it is the path as it is written everywhere else.
-    for (marked, plain) in [(r"\\?\UNC\", r"\\"), (r"\\?\", "")] {
-        for doubled in [true, false] {
-            let spelt = |path: &str| if doubled { path.replace('\\', "\\\\") } else { path.to_owned() };
-            text = replace_where(&text, &spelt(marked), &spelt(plain), &|_| true);
-        }
-    }
+    // of its own. Windows gives the path a folder really has with a mark in front of it,
+    // which says nothing.
+    let mut text = unmarked(&text.replace(|c: char| c.is_control(), " "));
     for (path, called) in places {
         for written in spellings(path) {
             text = replace_where(&text, &written, called, &name_ends);
@@ -456,10 +505,9 @@ mod tests {
         assert_eq!(logged(kept), expected);
 
         // What a start that was turned down says, as the screen words it.
-        let outside =
-            r"did not start the patch by itself: 설치 경로 밖으로 연결된 폴더가 있습니다. (C:\Nexon\Maple\Data\Sound)";
+        let outside = "did not start the patch by itself: 설치 경로 밖으로 연결된 폴더가 있습니다.\nC:\\Nexon\\Maple\\Data\\Sound";
         let expected =
-            r"did not start the patch by itself: 설치 경로 밖으로 연결된 폴더가 있습니다. (C:<install>\Data\Sound)";
+            r"did not start the patch by itself: 설치 경로 밖으로 연결된 폴더가 있습니다. C:<install>\Data\Sound";
         assert_eq!(logged(outside), expected);
 
         for line in [not_one, held, full, of_test, kept] {
@@ -580,7 +628,7 @@ mod tests {
             "[test] the folder is at 1208, minor 2: it holds what a minor patch starts from",
             "check failed: download failed (HTTP 503): unexpected answer",
             "could not read the maintenance information from the notice board: download failed: io: timeout",
-            "did not start the patch by itself: 디스크 공간이 부족합니다. C: 여유 공간을 34.6 GB 이상 확보해 주세요. (현재 15.8 GB)",
+            "did not start the patch by itself: 디스크 공간이 부족합니다. C: 드라이브의 여유 공간을 34.6 GB 이상 확보해 주세요(현재 15.8 GB).",
             "ended: 3 file(s) differ from the original: Data\\Base.wz, Data\\Map\\Map001.wz, MapleStory.exe",
             "ended: patch file names a path outside the install folder: ..\\..\\Windows\\evil.dll",
         ];

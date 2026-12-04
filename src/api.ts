@@ -8,9 +8,11 @@ import {
   browserAsks,
   browserAsksToCheck,
   browserChecking,
+  browserFailureReport,
   browserReport,
   browserStart,
   browserStartAt,
+  browserStartImmediate,
   browserView,
   inApp,
 } from "./standins";
@@ -35,6 +37,14 @@ export const restartWithRights = () => (inApp ? invoke<void>("restart_with_right
 /** Starts a patch of what the screen of `server` offers. Rejects with a `Refusal` when none is begun. */
 export const startPatch = (server: ServerId) =>
   inApp ? invoke<void>("start_patch", { server }) : browserStart(server);
+/**
+ * Chooses the immediate way and starts a patch of what the screen of `server` offers: the user
+ * took that way where it was offered for a run that was turned down for room. The way is the
+ * app's, for every client, and the backend keeps it whether or not a run is begun. Rejects with
+ * a `Refusal` when none is begun.
+ */
+export const startImmediatePatch = (server: ServerId) =>
+  inApp ? invoke<void>("start_immediate", { server }) : browserStartImmediate(server);
 /**
  * Starts a patch for `server` of the patch at `address`, which the user gave. Whether a patch
  * is fetched from there is the backend's to decide. Rejects with a `Refusal` when no run is
@@ -75,6 +85,13 @@ export const openDownloadPage = (server: ServerId) =>
   inApp ? invoke<void>("open_download_page", { server }) : Promise.resolve();
 /** Opens the page a newer version of this app is downloaded from. Which page that is, the backend knows. */
 export const openReleasePage = () => (inApp ? invoke<void>("open_release_page") : Promise.resolve());
+/**
+ * Opens Nexon's notice of the maintenance the page of `server` offers one of, or the client's
+ * board of notices where the backend knows of no notice of it. Which page that is, the backend
+ * knows.
+ */
+export const openNoticePage = (server: ServerId) =>
+  inApp ? invoke<void>("open_notice", { server }) : Promise.resolve();
 /** Lets the user pick the install folder of `server`, in a dialog the backend opens, and uses what they pick. */
 export const pickInstallDir = (server: ServerId) =>
   inApp ? invoke<void>("pick_install_dir", { server }) : Promise.resolve();
@@ -87,6 +104,15 @@ export const resetInstallDir = (server: ServerId) =>
  */
 export const runReport = (server: ServerId) =>
   inApp ? invoke<string | null>("run_report", { server }) : Promise.resolve<string | null>(browserReport);
+/**
+ * How the run of `server` went that failed as the failure the page was shown with the number
+ * `id`, as text to copy: whose run it was, where it failed and why, and what it left of the
+ * install folder. `null` when that is not the run of `server` that last ended.
+ */
+export const failureReport = (server: ServerId, id: number) =>
+  inApp
+    ? invoke<string | null>("failure_report", { server, id })
+    : Promise.resolve<string | null>(browserFailureReport(server));
 /**
  * Has the PC checked again for `server`: what kind of PC it is, and what is to be expected
  * of a patch on it. The check begins once nothing works in the install folder.

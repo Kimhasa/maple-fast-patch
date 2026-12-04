@@ -1,7 +1,9 @@
 //! Tests of the watch on the maintenance: of what is said of it, of the pace Nexon is read at,
-//! and of the block on the site.
+//! of the block on the site, and of the notice the lamp offers.
 
 use super::*;
+use crate::harness::StandIns;
+use crate::made::Registered;
 
 /// A look at `now` that found `underway`.
 fn look(now: i64, underway: Option<Hours>) -> Look {
@@ -196,11 +198,11 @@ fn listed() -> Vec<notice::Planned> {
 /// What the live game's site knows by a reading: it is always in season, and Nexon's
 /// service lists it.
 fn live(reading: &notice::Reading, now: notice::Minutes) -> Told {
-    Told::at(reading, now, true, true)
+    Told::at(reading, &[], &[], now, true, true)
 }
 
 fn open() -> Lamp {
-    Lamp { open: true, extended: false, until: None, season: true }
+    Lamp { open: true, extended: false, until: None, starts: None, notice: false, season: true }
 }
 
 /// The app's home is asked anew whether this version may still patch as a maintenance
@@ -257,13 +259,14 @@ fn a_maintenance_that_was_listed_closes_the_game_at_its_minute_without_asking_ag
     for minute in [50, 59] {
         let reading = watch.read(&listed, &[], at(3, minute));
         assert!(!reading.soon, "03:{minute}");
-        let told = Told { lamp: Some(open()), open: Some(true), underway: Some(false) };
+        let told = Told { lamp: Some(open()), open: Some(true), underway: Some(false), notice: None };
         assert_eq!(live(&reading, at(3, minute)), told);
     }
     let reading = watch.read(&listed, &[], at(4, 0));
     assert!(reading.soon);
-    let closed = Lamp { open: false, extended: false, until: Some("10:00".to_owned()), season: true };
-    let told = Told { lamp: Some(closed), open: Some(false), underway: Some(true) };
+    let until = Some("10:00".to_owned());
+    let closed = Lamp { open: false, extended: false, until, starts: None, notice: true, season: true };
+    let told = Told { lamp: Some(closed), open: Some(false), underway: Some(true), notice: None };
     assert_eq!(live(&reading, at(4, 0)), told);
 }
 
@@ -294,33 +297,184 @@ fn of_a_game_that_cannot_be_seen_into_only_what_closes_it_is_shown() {
     // Nothing is in the way as far as its board says. That is not the game being known to
     // be open: nothing is shown of it, and nothing is done on it.
     let reading = watch.read(&[], std::slice::from_ref(&check), now(15, 0));
-    let told = Told::at(&reading, now(15, 0), true, false);
-    assert_eq!(told, Told { lamp: None, open: None, underway: Some(false) });
+    let told = Told::at(&reading, &[], &[], now(15, 0), true, false);
+    assert_eq!(told, Told { lamp: None, open: None, underway: Some(false), notice: None });
 
     // A maintenance its board announces shows like any other.
     let reading = watch.read(&[], std::slice::from_ref(&check), now(15, 50));
-    let closed = Lamp { open: false, extended: false, until: Some("16:10".to_owned()), season: true };
-    let told = Told::at(&reading, now(15, 50), true, false);
-    assert_eq!(told, Told { lamp: Some(closed), open: Some(false), underway: Some(true) });
+    let until = Some("16:10".to_owned());
+    let closed = Lamp { open: false, extended: false, until, starts: None, notice: true, season: true };
+    let told = Told::at(&reading, &[], &[], now(15, 50), true, false);
+    assert_eq!(told, Told { lamp: Some(closed), open: Some(false), underway: Some(true), notice: None });
 
-    // Between two operating periods it is closed altogether: that is what shows,
-    // whatever else its board says, and it is no maintenance.
-    let off = Lamp { open: false, extended: false, until: None, season: false };
-    for reading in [watch.read(&[], &[check], now(15, 55)), notice::Reading::default()] {
-        let told = Told::at(&reading, now(15, 55), false, false);
-        assert_eq!((told.lamp, told.open), (Some(off.clone()), Some(false)));
+    // Between two operating periods it is closed altogether: that is what shows, with no
+    // time whatever else its board says, and it is no maintenance. Of one underway its
+    // notice is offered all the same.
+    let off = Lamp { open: false, extended: false, until: None, starts: None, notice: false, season: false };
+    let readings = [(watch.read(&[], &[check], now(15, 55)), true), (notice::Reading::default(), false)];
+    for (reading, underway) in readings {
+        let told = Told::at(&reading, &[], &[], now(15, 55), false, false);
+        assert_eq!((told.lamp, told.open), (Some(Lamp { notice: underway, ..off.clone() }), Some(false)));
     }
-    assert_eq!(Told::at(&notice::Reading::default(), now(15, 55), false, false).underway, Some(false));
+    assert_eq!(Told::at(&notice::Reading::default(), &[], &[], now(15, 55), false, false).underway, Some(false));
 }
 
 /// What the page is told of the lamp, by the names it draws it by.
 #[test]
 fn the_lamp_is_told_under_the_names_the_page_draws_it_by() {
-    let off = Lamp { open: false, extended: false, until: None, season: false };
-    let told = serde_json::json!({ "open": false, "extended": false, "until": null, "season": false });
+    let off = Lamp { open: false, extended: false, until: None, starts: None, notice: false, season: false };
+    let told = serde_json::json!({
+        "open": false, "extended": false, "until": null, "starts": null, "notice": false, "season": false
+    });
     assert_eq!(serde_json::to_value(off).unwrap(), told);
-    let told = serde_json::json!({ "open": true, "extended": false, "until": null, "season": true });
+    let told = serde_json::json!({
+        "open": true, "extended": false, "until": null, "starts": null, "notice": false, "season": true
+    });
     assert_eq!(serde_json::to_value(open()).unwrap(), told);
+    // A maintenance announced for later: when it begins, and its notice.
+    let announced = Lamp { starts: Some("2026.11.28 04:00".to_owned()), notice: true, ..open() };
+    let told = serde_json::json!({
+        "open": true, "extended": false, "until": null, "starts": "2026.11.28 04:00", "notice": true, "season": true
+    });
+    assert_eq!(serde_json::to_value(announced).unwrap(), told);
+}
+
+/// A moment of 2026-11-26, the day of the notices below, which is 20783 days after the first
+/// of 1970. An hour below zero is of the day before.
+fn on_the_day(hour: i64, minute: i64) -> notice::Minutes {
+    20_783 * 1440 + hour * 60 + minute
+}
+
+/// The patch of 2026-11-26 as the service lists it.
+fn the_patch() -> Vec<notice::Planned> {
+    let text = "[패치중] 11/26(목) ver1.2.422 클라이언트 패치(04:00~10:00)".to_owned();
+    vec![notice::Planned { begins: on_the_day(4, 0), ends: on_the_day(10, 0), text }]
+}
+
+fn on_board(id: u32, title: &str) -> notice::Notice {
+    notice::Notice { id, title: title.to_owned() }
+}
+
+/// The live board on the day, newest first: the patch, and two notices of other days.
+fn the_board(patch: &str) -> Vec<notice::Notice> {
+    vec![
+        on_board(150_510, patch),
+        on_board(150_506, "[패치완료] 11/24(화) ver1.2.421 마이너버전(4) 패치 (16:05 적용)"),
+        on_board(150_494, "[점검완료] 11/19(목) 전체 월드 채널 점검 (17:00~17:50)"),
+    ]
+}
+
+const PATCH_NOTICE: &str = "11/26(목) ver1.2.422 클라이언트 패치(4:00~10:00)";
+
+/// What the live game's site knows at `now` by what the service and the board say: what
+/// the lamp shows, and the notice on the board it opens.
+fn told_live(planned: &[notice::Planned], notices: &[notice::Notice], now: notice::Minutes) -> (Lamp, Option<u32>) {
+    let reading = notice::Watch::default().read(planned, notices, now);
+    let told = Told::at(&reading, planned, notices, now, true, true);
+    (told.lamp.expect("the live game's lamp"), told.notice)
+}
+
+/// A maintenance that is announced shows when it begins, as the end of one underway is
+/// written: the time on the day itself, with the date before it on another day. From the
+/// moment one is announced until it is over, the lamp offers its notice: the one on the
+/// board where the board has one of it, and while it is underway, the board where it has
+/// none.
+#[test]
+fn a_maintenance_that_is_announced_shows_when_it_begins_and_offers_its_notice() {
+    let (planned, board) = (the_patch(), the_board(PATCH_NOTICE));
+    let announced = |starts: &str| Lamp { starts: Some(starts.to_owned()), notice: true, ..open() };
+
+    // The evening before, and minutes before it begins.
+    assert_eq!(told_live(&planned, &board, on_the_day(-4, 0)), (announced("2026.11.26 04:00"), Some(150_510)));
+    assert_eq!(told_live(&planned, &board, on_the_day(3, 50)), (announced("04:00"), Some(150_510)));
+    // Underway: when it ends, and still its notice.
+    let closed = |extended, until: &str| Lamp {
+        open: false,
+        extended,
+        until: Some(until.to_owned()),
+        starts: None,
+        notice: true,
+        season: true,
+    };
+    assert_eq!(told_live(&planned, &board, on_the_day(4, 0)), (closed(false, "10:00"), Some(150_510)));
+    // Extended, as the board writes it into the notice's title: the same notice.
+    let longer = the_board("(연장)11/26(목) ver1.2.422 클라이언트 패치(4:00~12:00)");
+    assert_eq!(told_live(&planned, &longer, on_the_day(9, 40)), (closed(true, "12:00"), Some(150_510)));
+    // Going on past that time with no new end: no time is shown, and the notice is offered
+    // all the same.
+    let overdue = Lamp { until: None, ..closed(true, "12:00") };
+    assert_eq!(told_live(&planned, &longer, on_the_day(12, 10)), (overdue, Some(150_510)));
+    // A notice of its own for the extension, newer and so above the first one: the lamp
+    // opens that one, while announced and underway alike.
+    let mut both = vec![on_board(150_515, "(연장)11/26(목) ver1.2.422 클라이언트 패치(4:00~12:00)")];
+    both.extend(the_board(PATCH_NOTICE));
+    assert_eq!(told_live(&planned, &both, on_the_day(3, 50)), (announced("04:00"), Some(150_515)));
+    assert_eq!(told_live(&planned, &both, on_the_day(9, 40)), (closed(true, "12:00"), Some(150_515)));
+
+    // Only the service lists it so far: nothing is said of it until it begins, and then the
+    // board is what the lamp opens.
+    let others = &board[1..];
+    assert_eq!(told_live(&planned, others, on_the_day(3, 50)), (open(), None));
+    assert_eq!(told_live(&planned, others, on_the_day(4, 0)), (closed(false, "10:00"), None));
+
+    // Over, and nothing else announced: nothing more is said. The service still lists it.
+    let done = the_board("[패치완료] 11/26(목) ver1.2.422 클라이언트 패치(4:00~10:00)");
+    assert_eq!(told_live(&planned, &done, on_the_day(20, 0)), (open(), None));
+    assert_eq!(told_live(&[], &[], on_the_day(20, 0)), (open(), None));
+
+    // A check of all worlds that only the board announces, later the same day: its own
+    // notice, and not that of the patch before it.
+    let mut checked = vec![on_board(150_520, "11/26(목) 전체 월드 채널 점검 (17:00~17:50)")];
+    checked.extend(done);
+    assert_eq!(told_live(&planned, &checked, on_the_day(12, 0)), (announced("17:00"), Some(150_520)));
+    assert_eq!(told_live(&planned, &checked, on_the_day(17, 0)), (closed(false, "17:50"), Some(150_520)));
+}
+
+/// The test world's board is all there is of it. A maintenance there that is only announced
+/// shows nothing, as nothing is shown of the test world while nothing is in the way. One
+/// underway offers its notice, between two operating periods as well, with no time.
+#[test]
+fn the_test_world_offers_the_notice_of_a_maintenance_underway_in_season_or_not() {
+    let board = [on_board(195, "11/26(목) 전체 테스트월드 채널 점검 (15:50~16:10)")];
+    let told = |now, in_season| {
+        let reading = notice::Watch::default().read(&[], &board, now);
+        Told::at(&reading, &[], &board, now, in_season, false)
+    };
+    assert_eq!(told(on_the_day(15, 0), true), Told { lamp: None, open: None, underway: Some(false), notice: None });
+    let underway = told(on_the_day(15, 50), true);
+    assert_eq!(underway.lamp.map(|lamp| (lamp.until, lamp.notice)), Some((Some("16:10".to_owned()), true)));
+    assert_eq!(underway.notice, Some(195));
+    let shown = |told: &Told| told.lamp.clone().map(|lamp| (lamp.season, lamp.until, lamp.starts, lamp.notice));
+    let off = told(on_the_day(15, 0), false);
+    assert_eq!((shown(&off), off.notice), (Some((false, None, None, false)), None));
+    let off_underway = told(on_the_day(15, 55), false);
+    assert_eq!((shown(&off_underway), off_underway.notice), (Some((false, None, None, true)), Some(195)));
+}
+
+/// The notice opens at the client's own board, which is fixed in the app, with the number
+/// the board gave it: figures and nothing else, whatever its link held besides. Without a
+/// number the board itself opens.
+#[test]
+fn a_notice_opens_at_the_clients_own_board_by_its_number() {
+    assert_eq!(notice_page(&notice::LIVE, Some(150_510)), "https://maplestory.nexon.com/News/Notice/Inspection/150510");
+    assert_eq!(notice_page(&notice::TEST, Some(195)), "https://maplestory.nexon.com/Testworld/News/Inspect/195");
+    assert_eq!(notice_page(&notice::LIVE, None), "https://maplestory.nexon.com/News/Notice/Inspection");
+    assert_eq!(notice_page(&notice::TEST, None), "https://maplestory.nexon.com/Testworld/News/Inspect");
+
+    // A link that carries more than a number gives the number alone.
+    let link = r#"<a href="/News/Notice/Inspection/150510@elsewhere.example/x"><span>[점검] 11/26(목) ver1.2.422 클라이언트 패치(4:00~10:00)</span></a>"#;
+    let board = board_on(&format!(r#"<div class="news_board"><ul><li>{link}</li></ul></div>"#)).expect("a board");
+    let id = board.notices.first().map(|notice| notice.id);
+    assert_eq!(notice_page(&notice::LIVE, id), "https://maplestory.nexon.com/News/Notice/Inspection/150510");
+
+    // Each client's lamp opens its own board, by what its site knows.
+    let site = |client| Site::of(client, "data".into(), StandIns::default(), Registered::nowhere());
+    let (live, test) = (site(&mfp_kms::LIVE), site(&mfp_kms::TEST));
+    assert_eq!(notice_address(&live), "https://maplestory.nexon.com/News/Notice/Inspection");
+    live.told.lock().unwrap().notice = Some(150_510);
+    test.told.lock().unwrap().notice = Some(195);
+    assert_eq!(notice_address(&live), "https://maplestory.nexon.com/News/Notice/Inspection/150510");
+    assert_eq!(notice_address(&test), "https://maplestory.nexon.com/Testworld/News/Inspect/195");
 }
 
 const UNSEEN: notice::Block = notice::Block::Unseen;
