@@ -1,11 +1,11 @@
 //! One patch run from start to finish.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::apply::{self, Leftover, Step};
 use crate::busy;
@@ -42,6 +42,26 @@ pub enum Event {
     Progress { done: u64, total: u64 },
     /// The file being worked on.
     File(String),
+    /// How far the file the last `File` named has got, in a step that builds new files one
+    /// at a time (`Trial`, `Rebuild`): its bytes done, and its whole length as the patch
+    /// gives it. Sent right after that `File` with `done` at zero, and then with every
+    /// `Progress` of the file's bytes, just before it. No other step sends it. A file that
+    /// is `Kept` has none, and neither has one that the immediate way names as it puts it
+    /// in place.
+    ///
+    /// The figures are the file's own. One file is built at a time, its bytes counted as
+    /// they are written, in their order, by the one thread that writes them: no byte of
+    /// another file comes between. So for one file `done` never goes down and `total`
+    /// never changes, `done` grows by what the `Progress` after it grows by, and a file
+    /// that is through is at `done` equal to `total` before the next file is named. A new
+    /// file that the safe way finds in place already is named all the same, and goes from
+    /// zero to its length at once. An empty file is at 0 of 0 where it is named; one that
+    /// is built is not named. `done` passes `total` only where the patch file was changed
+    /// under the run, which then fails on that file.
+    ///
+    /// A file that a pause or a failure cuts short is not kept. The next run builds it again
+    /// from its start, and names it again at zero.
+    FileProgress { done: u64, total: u64 },
     /// A new file that an earlier, interrupted run had already built was checked and is kept:
     /// its name and size. The size is part of the next `Progress`, though nothing was built.
     Kept { name: String, bytes: u64 },
@@ -72,6 +92,14 @@ pub enum Event {
     /// What was found out about the drive the game is on, and how it is read because of
     /// that. Sent once, before the game files are checked. See [`storage`].
     Storage { file_system: String, seek_ms: Option<f64>, slow: bool, readers: usize, checkers: usize, unbuffered: bool },
+    /// What the patch file does, as the run read it once the file was whole and checked:
+    /// every file it writes with its checksum and length, and every file it starts from
+    /// with the checksum that one must have. Sent once, before the game files are checked.
+    ///
+    /// A run that goes through removes its work folder, and with it the patch file that was
+    /// fetched there. Whoever wants to keep what the patch says of the game's files takes it
+    /// from here, and does not have to read the file a second time.
+    Plan(Arc<Plan>),
 }
 
 pub enum Source {
@@ -392,6 +420,9 @@ pub fn run_on_disk(
     }
     let half_patched = pinned.is_some();
     refuse_patch_that_deletes_the_game(programs, &plan)?;
+    // Handed on as it is and not as a copy: whoever takes it shares it with the run.
+    let plan = Arc::new(plan);
+    on_event(Event::Plan(Arc::clone(&plan)));
     blocked_unless_empty(preflight::check_inside_install(&dirs.install, &apply::target_dirs(&plan, &dirs)))?;
     // A folder that is half patched is not turned away on what sizes say. Going on is all
     // that helps it, and the check that is made once its files are read asks it for the
@@ -763,17 +794,51 @@ fn build_all(
     on_event(Event::Stage(Stage::Rebuild));
     let total = plan.new_bytes();
     let mut done = 0u64;
-    let mut current = String::new();
+    let mut building = Building::new(plan);
     stage::stage_with(profile, patch, plan, checked, dirs, stop, &mut |name, bytes, kept| {
         if kept {
             on_event(Event::Kept { name: name.to_owned(), bytes });
-        } else if current != name {
-            current = name.to_owned();
-            on_event(Event::File(current.clone()));
+        } else {
+            building.add(name, bytes, on_event);
         }
         done += bytes;
         on_event(Event::Progress { done, total });
     })
+}
+
+/// Tells of the new files of a step that builds them one at a time: names each when the
+/// first of its bytes are done, and says how far it has got (see [`Event::FileProgress`]).
+/// The step's own [`Event::Progress`] is for its caller to send, right after.
+///
+/// A file is told apart from the one before it by its name. Every name comes once in a
+/// patch, and its bytes all come before those of the next file.
+pub(crate) struct Building<'a> {
+    /// The length the patch gives each new file, by the file's name.
+    lengths: HashMap<&'a str, u64>,
+    /// The file named last, how much of it is done, and its length.
+    name: String,
+    done: u64,
+    total: u64,
+}
+
+impl<'a> Building<'a> {
+    pub(crate) fn new(plan: &'a Plan) -> Building<'a> {
+        let lengths = plan.entries.iter().map(|entry| (entry.name.as_str(), entry.new_len())).collect();
+        Building { lengths, name: String::new(), done: 0, total: 0 }
+    }
+
+    /// `bytes` more of the file `name` are done. A file that is not the one named last is
+    /// named first, at none of its bytes.
+    pub(crate) fn add(&mut self, name: &str, bytes: u64, on_event: &mut (dyn FnMut(Event) + Send)) {
+        if self.name != name {
+            self.name = name.to_owned();
+            (self.done, self.total) = (0, self.lengths.get(name).copied().unwrap_or_default());
+            on_event(Event::File(self.name.clone()));
+            on_event(Event::FileProgress { done: 0, total: self.total });
+        }
+        self.done += bytes;
+        on_event(Event::FileProgress { done: self.done, total: self.total });
+    }
 }
 
 /// Moves into place what is built and not there yet, removes what the patch deletes and

@@ -20,8 +20,8 @@ use mfp_engine::stage::{self, Checked, Dirs};
 use mfp_engine::storage::Profile;
 use mfp_engine::{Error, Event, Options, Outcome, Stage};
 use support::{
-    ALLOWANCE, Drive, GO, LAYOUTS, LIVE, Op, PatchBuilder, Rng, World, copy, files_under, least_room, note_placed,
-    on_disk, run, tree_size,
+    ALLOWANCE, Drive, Figures, GO, LAYOUTS, LIVE, Op, PatchBuilder, Rng, World, copy, files_under, least_room, moment,
+    note_placed, on_disk, run, tree_size,
 };
 
 const KIB: usize = 1 << 10;
@@ -350,7 +350,7 @@ fn pausing_at_any_moment_leaves_every_file_whole_and_the_run_can_go_on() {
             // The files named as placed, over all the runs it takes.
             let mut placed = Vec::new();
             let first = run_tight(&patch(true), &drive, &stop, &mut |event| {
-                events += 1;
+                events += usize::from(moment(&event));
                 if events == pause_at {
                     stop.store(true, Ordering::Relaxed);
                 }
@@ -1524,8 +1524,8 @@ fn run_paused_at_any_moment_is_finished_whichever_way_is_chosen_by_then() {
             let (case, plan) = small_case();
             let stop = AtomicBool::new(false);
             let mut told = 0;
-            let first = run_with_room(&case.options(began), &stop, &mut |_| {
-                told += 1;
+            let first = run_with_room(&case.options(began), &stop, &mut |event| {
+                told += usize::from(moment(&event));
                 stop.store(told > pause_at, Ordering::Relaxed);
             });
             match first {
@@ -1636,7 +1636,7 @@ fn run_begun_with_room_and_gone_on_without_it_is_tried_before_its_first_file_is_
         let mut told = 0;
         let mut watch = Watch::new(&case, &what);
         let first = run_with_room(&case.options(true), &stop, &mut |event| {
-            told += 1;
+            told += usize::from(moment(&event));
             stop.store(told > pause_at, Ordering::Relaxed);
             watch.see(&event);
         });
@@ -1685,7 +1685,7 @@ fn run_begun_without_room_and_gone_on_with_it_builds_the_rest_before_its_first_f
         let mut told = 0;
         let mut watch = Watch::new(&case, &what);
         let first = run_tight(&case.options(true), &drive, &stop, &mut |event| {
-            told += 1;
+            told += usize::from(moment(&event));
             stop.store(told > pause_at, Ordering::Relaxed);
             watch.see(&event);
         });
@@ -1738,7 +1738,7 @@ fn patch_that_cannot_be_built_is_found_before_anything_is_replaced_though_the_ro
             let (mut told, mut placed) = (0, 0);
             let first = {
                 let mut at_event = |event: Event| {
-                    told += 1;
+                    told += usize::from(moment(&event));
                     stop.store(told > pause_at, Ordering::Relaxed);
                     placed += usize::from(matches!(event, Event::Placed { .. }));
                 };
@@ -1768,4 +1768,142 @@ fn patch_that_cannot_be_built_is_found_before_anything_is_replaced_though_the_ro
         }
         assert!(gone_on > 3, "began with room: {began_with_room}: only {gone_on} pauses came before the file");
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// What a run says of each file it builds: its own bytes and its own length, and nothing
+// of another's.
+// ---------------------------------------------------------------------------------------
+
+/// The new files of `plan` that are not empty, in its order: what a run that builds them
+/// all tells of, each with its figures.
+fn new_files(plan: &Plan) -> Vec<String> {
+    plan.entries.iter().filter(|entry| entry.new_len() > 0).map(|entry| entry.name.clone()).collect()
+}
+
+/// The immediate way tells of each file it builds as the safe way does: in the trial, which
+/// builds every file once to nowhere, and again in the rounds. A file it names as it puts it
+/// in place has no figures.
+#[test]
+fn each_file_built_the_immediate_way_is_told_of_from_none_to_its_length_in_the_trial_and_the_rounds() {
+    let (mut with_trial, mut placed_early, mut in_pieces) = (0, 0, 0);
+    for layout in LAYOUTS {
+        for seed in [3, 11, 19] {
+            let what = format!("{layout:?} seed {seed}");
+            let world = World::random(seed, layout);
+            let new = new_files(&look(&world.install, &world.patch).1);
+            let drive = Drive::tight(&world.install, &world.patch);
+            let (mut figures, mut rebuilding) = (Figures::default(), false);
+            let outcome = run_tight(&options(&world.install, &world.patch, true), &drive, &GO, &mut |event| {
+                figures.see(&event);
+                match event {
+                    Event::Stage(stage) => rebuilding = stage == Stage::Rebuild,
+                    Event::Placed { .. } if rebuilding => placed_early += 1,
+                    _ => {}
+                }
+            })
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let figures = figures.finish();
+            world.assert_patched(&what);
+            assert!(outcome.immediate, "{what}");
+            assert_eq!(figures.names(Stage::Rebuild), new, "{what}");
+            let tried = figures.names(Stage::Trial);
+            if !tried.is_empty() {
+                assert_eq!(tried, new, "{what}: the trial");
+                with_trial += 1;
+            }
+            in_pieces += figures.told.iter().filter(|told| told.figures > 3).count();
+
+            // With room for everything, every file is built in one round and none is tried.
+            let world = World::random(seed, layout);
+            let mut figures = Figures::default();
+            run_with_room(&options(&world.install, &world.patch, true), &GO, &mut |event| figures.see(&event))
+                .unwrap_or_else(|e| panic!("{what}, with room: {e}"));
+            let figures = figures.finish();
+            world.assert_patched(&format!("{what}, with room"));
+            assert_eq!(figures.names(Stage::Rebuild), new, "{what}, with room");
+            assert!(figures.names(Stage::Trial).is_empty(), "{what}, with room");
+        }
+    }
+    assert!(with_trial > 0, "no run had a trial");
+    assert!(placed_early > 0, "no file was placed while others were built");
+    assert!(in_pieces > 5, "only {in_pieces} files were built in more than two pieces");
+}
+
+/// A run that goes on after a pause, in the trial or in a round, keeps what was built and
+/// not placed and says nothing of its bytes. It tells of every file it builds, in a trial
+/// or a round, from none, the one that was cut short included.
+#[test]
+fn run_that_goes_on_the_immediate_way_tells_of_each_file_it_builds_from_none() {
+    let (mut in_trial, mut in_rounds, mut half) = (0, 0, 0);
+    // Paused at the first figure past none of a file, then at the second, and so on.
+    for pause_at in 1.. {
+        let what = format!("paused at figure {pause_at}");
+        let (case, plan) = case_of_rounds();
+        let new: BTreeSet<String> = new_files(&plan).into_iter().collect();
+        let drive = case.tight_drive();
+        let stop = AtomicBool::new(false);
+        let (mut figures, mut placed, mut seen) = (Figures::default(), Vec::new(), 0);
+        let (mut stage, mut paused_in) = (None, None);
+        let first = run_tight(&case.options(true), &drive, &stop, &mut |event| {
+            match event {
+                Event::Stage(now) => stage = Some(now),
+                Event::FileProgress { done, .. } if done > 0 => {
+                    seen += 1;
+                    if seen == pause_at {
+                        stop.store(true, Ordering::Relaxed);
+                        paused_in = stage;
+                    }
+                }
+                _ => {}
+            }
+            figures.see(&event);
+            note_placed(&mut placed, event);
+        });
+        if first.is_ok() {
+            assert!(seen < pause_at, "{what}: the pause was not taken");
+            break;
+        }
+        assert!(matches!(first, Err(Error::Stopped)), "{what}: {first:?}");
+        case.assert_whole(&plan, &what);
+        match paused_in {
+            Some(Stage::Trial) => in_trial += 1,
+            Some(Stage::Rebuild) => in_rounds += 1,
+            other => panic!("{what}: paused in {other:?}"),
+        }
+        half += usize::from(half_patched(&case.install));
+        // Paused at the last figure of the trial, the run ends that step and stops before it
+        // names a file in the rounds. Anywhere else, the file it was building is cut short.
+        let (before, cut) = figures.cut_short();
+        let cut = cut.filter(|cut| cut.stage == Stage::Rebuild);
+
+        let mut figures = Figures::default();
+        run_tight(&case.options(true), &drive, &GO, &mut |event| figures.see(&event))
+            .unwrap_or_else(|e| panic!("{what}, gone on: {e}"));
+        let figures = figures.finish();
+        case.assert_patched(&format!("{what}, gone on"));
+
+        // What the first run built in its rounds was placed or is kept now. A file paused at
+        // its last figure was built as well. Everything else is built now, once.
+        let mut built_before: BTreeSet<String> = before.names(Stage::Rebuild).into_iter().collect();
+        if let Some(cut) = cut.as_ref().filter(|cut| cut.done == cut.total) {
+            built_before.insert(cut.name.clone());
+        }
+        let placed: BTreeSet<String> = placed.into_iter().collect();
+        let kept: BTreeSet<String> = figures.kept.iter().map(|(_, name)| name.clone()).collect();
+        assert_eq!(kept, built_before.difference(&placed).cloned().collect(), "{what}");
+        let built_now = figures.names(Stage::Rebuild);
+        let built: BTreeSet<String> = built_now.iter().cloned().collect();
+        assert_eq!(built.len(), built_now.len(), "{what}: a file was built twice");
+        assert!(built.is_disjoint(&built_before), "{what}: built again");
+        assert_eq!(built.union(&built_before).cloned().collect::<BTreeSet<_>>(), new, "{what}");
+        if let Some(cut) = &cut {
+            assert_eq!(built.contains(&cut.name), cut.done < cut.total, "{what}: {}", cut.name);
+        }
+        // A trial, where there is one, tries what is still to be built, and nothing else.
+        let tried = figures.names(Stage::Trial);
+        assert!(tried.is_empty() || tried == built_now, "{what}: tried {tried:?}, built {built_now:?}");
+    }
+    assert!(in_trial > 0 && in_rounds > 0, "paused {in_trial} times in the trial, {in_rounds} in the rounds");
+    assert!(half > 0, "no pause came after a file was placed");
 }

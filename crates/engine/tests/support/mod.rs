@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use mfp_engine::container::PatchFile;
 use mfp_engine::plan::{self, Layout};
 use mfp_engine::preflight::{LOCK_FILE_NAME, Programs, SPACE_MARGIN, WORK_DIR_NAME};
-use mfp_engine::{Error, Event, Options, Outcome, Source, immediate, run_for, stage};
+use mfp_engine::{Error, Event, Options, Outcome, Source, Stage, immediate, run_for, stage};
 
 /// Never set: a run that is not asked to pause.
 pub static GO: AtomicBool = AtomicBool::new(false);
@@ -241,6 +241,193 @@ impl World {
         assert_eq!(named.len(), placed.len(), "{what}: a file was named as placed more than once: {placed:?}");
         assert_eq!(named, self.new_files(), "{what}: the files named as placed are not the new files of the folder");
     }
+}
+
+/// Whether `event` is a moment of its own, for a test that pauses or ends a run at each
+/// moment in turn. A figure of a file ([`Event::FileProgress`]) is not: it is told in the
+/// same breath as the `File` or the `Progress` next to it, and a run stopped at it stops
+/// where it would at that one. Counted, it would only make such a test run longer.
+pub fn moment(event: &Event) -> bool {
+    !matches!(event, Event::FileProgress { .. })
+}
+
+/// A file that a step built, or found in place, as its figures told of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Told {
+    pub stage: Stage,
+    pub name: String,
+    /// The last figures: bytes done, and the whole length.
+    pub done: u64,
+    pub total: u64,
+    /// How many figures came, the first at zero among them.
+    pub figures: usize,
+}
+
+/// Where a run is in what it says of one file, as far as the order of the figures goes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Said {
+    #[default]
+    Other,
+    /// A `File` in a step that builds.
+    Named,
+    /// The first figure of the file named, at zero.
+    Started,
+    /// A later figure of it.
+    Grew,
+    /// A `Progress` in a step that builds.
+    Counted,
+}
+
+/// The file a step that builds named last: its name, its last figures, done and whole
+/// length, and how many figures it has had.
+struct Current {
+    name: String,
+    figures: Option<(u64, u64)>,
+    count: usize,
+}
+
+/// Watches what a run says of each file it builds ([`Event::FileProgress`]) and fails at
+/// the first figure that is not exact: one that is not the file's own, goes down, has a
+/// length other than the patch gives, or comes where it does not belong. The lengths are
+/// taken from the `Plan` the run hands on.
+///
+/// What is checked, at every event:
+/// - figures come only in `Trial` and `Rebuild`, and only for the file the last `File`
+///   named: the first right after it, at zero and the file's length; every later one right
+///   before a `Progress`, which grows by exactly what the figure grew by;
+/// - a `File` in those steps is followed by its first figure, or by `Placed` where the
+///   immediate way puts that file in place, and then has none;
+/// - a `Kept` has no figures, and the `Progress` after it grows by its size;
+/// - for one file `done` never goes down and `total` never changes, and a file is at
+///   `done` equal to `total` when the next is named or the step ends.
+#[derive(Default)]
+pub struct Figures {
+    lengths: BTreeMap<String, u64>,
+    stage: Option<Stage>,
+    said: Said,
+    /// The file the last `File` of a step that builds named.
+    current: Option<Current>,
+    /// What the step's next `Progress` has to grow by, where that is known.
+    owed: Option<u64>,
+    /// Where the step's `Progress` stands.
+    counted: u64,
+    /// Every file that had figures, in the order they came.
+    pub told: Vec<Told>,
+    /// Every file that was kept, with the step it was kept in.
+    pub kept: Vec<(Stage, String)>,
+}
+
+impl Figures {
+    pub fn see(&mut self, event: &Event) {
+        let builds = matches!(self.stage, Some(Stage::Trial | Stage::Rebuild));
+        let said = std::mem::take(&mut self.said);
+        let file = || self.current.as_ref().map(|current| current.name.clone());
+        match said {
+            Said::Named => assert!(
+                matches!(event, Event::FileProgress { done: 0, .. } | Event::Placed { .. }),
+                "{:?} named in {:?} and then {}",
+                file(),
+                self.stage,
+                kind(event)
+            ),
+            Said::Started => {
+                assert!(matches!(event, Event::FileProgress { .. }), "{:?}: first figure, then {}", file(), kind(event))
+            }
+            Said::Grew => {
+                assert!(matches!(event, Event::Progress { .. }), "{:?}: a figure, then {}", file(), kind(event))
+            }
+            Said::Other | Said::Counted => {}
+        }
+        match event {
+            Event::Plan(plan) => {
+                self.lengths = plan.entries.iter().map(|entry| (entry.name.clone(), entry.new_len())).collect();
+            }
+            Event::Stage(stage) => {
+                self.leave();
+                (self.stage, self.owed, self.counted) = (Some(*stage), None, 0);
+            }
+            Event::File(name) if builds => {
+                self.leave();
+                self.current = Some(Current { name: name.clone(), figures: None, count: 0 });
+                self.said = Said::Named;
+            }
+            Event::FileProgress { done, total } => {
+                assert!(builds, "figures of a file in {:?}", self.stage);
+                let Current { name, figures, count } =
+                    self.current.as_mut().expect("figures before any file was named");
+                *count += 1;
+                match figures {
+                    None => {
+                        assert_eq!(said, Said::Named, "{name}: a first figure that does not follow its name");
+                        assert_eq!(*done, 0, "{name}: the first figure is not at zero");
+                        assert_eq!(Some(total), self.lengths.get(name.as_str()), "{name}: not the patch's length");
+                        *figures = Some((0, *total));
+                        self.said = Said::Started;
+                    }
+                    Some((was, of)) => {
+                        assert!(matches!(said, Said::Started | Said::Counted), "{name}: a figure after {said:?}");
+                        assert_eq!(total, of, "{name}: the length changed");
+                        assert!(*done >= *was, "{name}: went from {was} to {done}");
+                        assert!(*done <= *total, "{name}: {done} passed its length {total}");
+                        self.owed = Some(*done - *was);
+                        *was = *done;
+                        self.said = Said::Grew;
+                    }
+                }
+            }
+            Event::Kept { name, bytes } if builds => {
+                assert!(self.owed.is_none(), "{name} kept while a figure waits for its count");
+                self.kept.push((self.stage.unwrap(), name.clone()));
+                self.owed = Some(*bytes);
+            }
+            Event::Progress { done, .. } if builds => {
+                assert!(*done >= self.counted, "the step went from {} to {done}", self.counted);
+                if let Some(owed) = self.owed.take() {
+                    assert_eq!(*done - self.counted, owed, "{:?}: the step grew by another figure", file());
+                }
+                self.counted = *done;
+                self.said = Said::Counted;
+            }
+            _ => {}
+        }
+    }
+
+    /// The file named last is left behind: it has to be through.
+    fn leave(&mut self) {
+        if let Some(told) = self.take_current() {
+            assert_eq!(told.done, told.total, "{} was left at {} of {}", told.name, told.done, told.total);
+            self.told.push(told);
+        }
+    }
+
+    fn take_current(&mut self) -> Option<Told> {
+        let Current { name, figures, count } = self.current.take()?;
+        let (done, total) = figures?;
+        Some(Told { stage: self.stage.unwrap(), name, done, total, figures: count })
+    }
+
+    /// For a run that went through: the last file has to be through as well.
+    pub fn finish(mut self) -> Figures {
+        self.leave();
+        self
+    }
+
+    /// For a run that was paused or failed. The file it was building, if any, is given
+    /// apart, as far as it got.
+    pub fn cut_short(mut self) -> (Figures, Option<Told>) {
+        let last = self.take_current();
+        (self, last)
+    }
+
+    /// The files of `stage` that had figures, by name, in the order they came.
+    pub fn names(&self, stage: Stage) -> Vec<String> {
+        self.told.iter().filter(|told| told.stage == stage).map(|told| told.name.clone()).collect()
+    }
+}
+
+/// What kind of event this is, without what it carries: a plan can be long.
+fn kind(event: &Event) -> String {
+    format!("{event:?}").split([' ', '(', '{']).next().unwrap_or_default().to_owned()
 }
 
 /// Adds the name of a file to `placed` when `event` says that it has taken its place.

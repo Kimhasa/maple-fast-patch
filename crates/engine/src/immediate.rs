@@ -46,7 +46,7 @@ use crate::container::PatchFile;
 use crate::error::{Error, Result, blocked_unless_empty};
 use crate::plan::{self, Action, Entry, Plan};
 use crate::preflight::{self, Programs, SPACE_MARGIN, SpaceNeed};
-use crate::run::{Event, Stage};
+use crate::run::{Building, Event, Stage};
 use crate::stage::{self, Checked, Dirs};
 use crate::storage::Profile;
 
@@ -450,16 +450,13 @@ impl Rounds<'_> {
 
         on_event(Event::Stage(Stage::Trial));
         let mut done = 0u64;
-        let mut current = String::new();
+        let mut building = Building::new(plan);
         stage::try_build(profile, patch, plan, &done_already, dirs, stop, &mut |name, bytes| {
             // Every entry that is passed over is reported as done as well.
             if !tried.contains(name) {
                 return;
             }
-            if current != name {
-                current = name.to_owned();
-                on_event(Event::File(current.clone()));
-            }
+            building.add(name, bytes, on_event);
             done += bytes;
             on_event(Event::Progress { done, total });
         })
@@ -524,7 +521,7 @@ impl Rounds<'_> {
         let outside: BTreeSet<String> =
             plan.entries.iter().filter(|entry| !round.contains(&entry.name)).map(|entry| entry.name.clone()).collect();
         let (total, mut done) = (self.total, self.done);
-        let mut current = String::new();
+        let mut building = Building::new(plan);
         let built = stage::stage_with(
             profile,
             patch,
@@ -538,10 +535,7 @@ impl Rounds<'_> {
                 if !round.contains(name) {
                     return;
                 }
-                if current != name {
-                    current = name.to_owned();
-                    on_event(Event::File(current.clone()));
-                }
+                building.add(name, bytes, on_event);
                 done += bytes;
                 on_event(Event::Progress { done, total });
             },

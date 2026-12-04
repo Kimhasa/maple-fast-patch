@@ -17,7 +17,7 @@ use mfp_engine::plan::{self, Layout, Plan};
 use mfp_engine::stage::{self, Checked, Dirs};
 use mfp_engine::storage::{Choice, Profile};
 use mfp_engine::{Error, Event, Options};
-use support::{GO, LAYOUTS, Op, PatchBuilder, Rng, copy, files_under, on_disk, run};
+use support::{Figures, GO, LAYOUTS, Op, PatchBuilder, Rng, copy, files_under, on_disk, run};
 
 const MIB: usize = 1 << 20;
 
@@ -770,5 +770,43 @@ fn run_says_how_it_reads_the_drive_and_follows_the_choice_made_for_it() {
         assert_eq!(*profile, expected, "{what}");
         assert_eq!(*stages_before, 1, "{what}");
         assert!(cfg!(not(windows)) || !file_system.is_empty(), "{what}: the file system has no name");
+    }
+}
+
+/// What a run says of each file it builds is that file's own, however many copies are being
+/// fetched at once and however the drive is read: thousands of small parts, and copies of a
+/// megabyte at a time that reader threads fetch side by side. The bytes of a file are
+/// counted as they are written, in their order, and every one of them before the next file
+/// is named.
+#[test]
+fn figures_of_each_file_are_its_own_however_many_copies_are_fetched_at_once() {
+    const BIG: &str = r"Data\Big.wz";
+    for choice in [Choice::Fast, Choice::Slow] {
+        for layout in LAYOUTS {
+            let what = format!("{choice:?} {layout:?}");
+            let mut case = many_small_parts(layout, 67, 3000);
+            let mut rng = Rng::new(71);
+            let big = rng.bytes(3 * MIB + 5);
+            fs::write(on_disk(&case.install, BIG), &big).unwrap();
+            case.before.insert(BIG.to_owned(), big);
+            let ops =
+                [copy(BIG, 2 * MIB, MIB), Op::Literal(rng.bytes(MIB + 7)), copy(BIG, 3, 2 * MIB), Op::Fill(9, 300_000)];
+            case.rebuild(BIG, &ops);
+            case.open();
+
+            let mut figures = Figures::default();
+            run(&Options { storage: choice, ..case.options() }, &GO, &mut |event| figures.see(&event))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let figures = figures.finish();
+            case.assert_install_patched(&what);
+            let told: BTreeMap<String, u64> = figures.told.iter().map(|told| (told.name.clone(), told.total)).collect();
+            let made: BTreeMap<String, u64> =
+                case.after.iter().map(|(name, contents)| (name.clone(), contents.len() as u64)).collect();
+            assert_eq!(told, made, "{what}");
+            assert_eq!(figures.told.len(), made.len(), "{what}: a file was named twice");
+            let more_than = |name: &str, most| figures.told.iter().any(|told| told.name == name && told.figures > most);
+            assert!(more_than(r"Data\A.wz", 1000) && more_than(r"Data\Sub\B.wz", 1000), "{what}: {:?}", figures.told);
+            assert!(more_than(BIG, 5), "{what}: {:?}", figures.told);
+        }
     }
 }

@@ -25,7 +25,7 @@ use mfp_engine::run::{self, Disk, half_patched, run_on_disk};
 use mfp_engine::stage::{self, Dirs};
 use mfp_engine::storage::Profile;
 use mfp_engine::{Error, Event, Options, Outcome, Stage};
-use support::{Drive, GO, LAYOUTS, LIVE, Op, PatchBuilder, copy, files_under, on_disk};
+use support::{Drive, GO, LAYOUTS, LIVE, Op, PatchBuilder, copy, files_under, moment, on_disk};
 
 const EXE: &str = "MapleStory.exe";
 const A: &str = r"Data\A.wz";
@@ -1224,8 +1224,8 @@ fn what_a_finished_apply_could_not_remove_is_not_in_the_way_of_the_next_apply() 
 fn die_at(case: &Case, drive: Option<&Drive>, at: usize) -> Option<()> {
     let mut told = 0;
     let died = catch_unwind(AssertUnwindSafe(|| {
-        let mut count = |_: Event| {
-            told += 1;
+        let mut count = |event: Event| {
+            told += usize::from(moment(&event));
             if told > at {
                 std::panic::resume_unwind(Box::new("killed"));
             }

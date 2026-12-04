@@ -2,9 +2,10 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mfp_engine::apply::{self, Leftover};
 use mfp_engine::container::PatchFile;
@@ -13,7 +14,7 @@ use mfp_engine::preflight::{self, Problem, SPACE_MARGIN};
 use mfp_engine::run::run_on;
 use mfp_engine::stage::{self, Dirs};
 use mfp_engine::{Error, Event, Options, Outcome, Source, Stage, crc, run_for};
-use support::{GO, LAYOUTS, LIVE, Op, PatchBuilder, TEST, World, files_under, run};
+use support::{Figures, GO, LAYOUTS, LIVE, Op, PatchBuilder, TEST, World, files_under, run};
 
 const OLD_SKILL: &[u8] = b"AAAAAAAAAABBBBBBBBBBCCCCCCCCCC";
 const OLD_MOB: &[u8] = b"0123456789";
@@ -126,6 +127,36 @@ fn scan_lists_what_the_patch_will_do() {
     assert_eq!(plan.new_bytes(), (NEW_STRING.len() + NEW_SKILL.len()) as u64);
 }
 
+/// A run hands on what it read of its patch file: once, before it checks the game files,
+/// and the same that reading the file by itself gives. When the run is through, the patch
+/// file may be gone with the work folder; what it says is with whoever took it.
+#[test]
+fn run_hands_on_what_its_patch_file_does_before_it_checks_the_game_files() {
+    for layout in LAYOUTS {
+        let fx = fixture(layout);
+        let read = plan::scan(&PatchFile::open(&fx.patch).unwrap(), &GO).unwrap();
+        let (mut heard, mut handed) = (Vec::new(), Vec::new());
+        let mut listen = |event: Event| match event {
+            Event::Stage(stage) => heard.push(format!("{stage:?}")),
+            Event::Plan(plan) => {
+                heard.push("Plan".to_owned());
+                handed.push(plan);
+            }
+            _ => {}
+        };
+        run(&options(&fx), &GO, &mut listen).unwrap();
+        // A run that finds every file in place has read the patch file all the same.
+        run(&options(&fx), &GO, &mut listen).unwrap();
+
+        assert_eq!(heard[..3], ["VerifyPatch", "Plan", "VerifyInstall"], "{layout:?}");
+        assert_eq!(heard.iter().filter(|said| *said == "Plan").count(), 2, "{layout:?}: {heard:?}");
+        for plan in &handed {
+            assert_eq!((plan.layout, &plan.originals, &plan.entries), (read.layout, &read.originals, &read.entries));
+            assert_eq!((plan.contents_len, &plan.reach), (read.contents_len, &read.reach), "{layout:?}");
+        }
+    }
+}
+
 #[test]
 fn running_the_same_patch_twice_changes_nothing_the_second_time() {
     let fx = fixture(Layout::Table);
@@ -221,6 +252,152 @@ fn stopping_keeps_built_files_and_the_next_run_finishes() {
     assert!(kept.iter().any(|name| name.ends_with("String_000.wz")), "not reported as kept: {kept:?}");
     assert_eq!(outcome, Outcome { files_changed: 3, immediate: false });
     assert_patched(&fx, Layout::Table);
+}
+
+/// Runs a patch and watches what it says of each file it builds; see [`Figures`].
+fn watched(options: &Options, stop: &AtomicBool) -> (Result<Outcome, Error>, Figures) {
+    let mut figures = Figures::default();
+    let ran = run(options, stop, &mut |event| figures.see(&event));
+    (ran, figures)
+}
+
+/// The new files of a patch that are not empty, by name and length, in its order: what a
+/// run that builds them all names, each with its figures.
+fn new_files_of(patch: &Path) -> Vec<(String, u64)> {
+    let plan = plan::scan(&PatchFile::open(patch).unwrap(), &GO).unwrap();
+    plan.entries.iter().filter(|entry| entry.new_len() > 0).map(|entry| (entry.name.clone(), entry.new_len())).collect()
+}
+
+fn told_of(figures: &Figures) -> Vec<(String, u64)> {
+    figures.told.iter().map(|told| (told.name.clone(), told.total)).collect()
+}
+
+/// The safe way tells of each file it builds as it goes: at none of it right after it is
+/// named, and then with every count of the step, byte for byte up to its length. A run
+/// that finds every file in place already names them all the same, each at its length at
+/// once.
+#[test]
+fn each_file_built_the_safe_way_is_told_of_from_none_to_its_length() {
+    for layout in LAYOUTS {
+        let fx = fixture(layout);
+        let (ran, figures) = watched(&options(&fx), &GO);
+        ran.unwrap();
+        let figures = figures.finish();
+        assert_patched(&fx, layout);
+        assert_eq!(told_of(&figures), new_files_of(&fx.patch), "{layout:?}");
+        assert!(figures.told.iter().all(|told| told.stage == Stage::Rebuild), "{layout:?}: {:?}", figures.told);
+
+        let (ran, again) = watched(&options(&fx), &GO);
+        assert_eq!(ran.unwrap().files_changed, 0, "{layout:?}");
+        let again = again.finish();
+        assert_eq!(told_of(&again), new_files_of(&fx.patch), "{layout:?}, again");
+        assert!(again.told.iter().all(|told| told.figures == 2), "{layout:?}, again: {:?}", again.told);
+    }
+
+    // Files of many pieces: patch data, filler and copies, some of them over a megabyte.
+    let mut in_pieces = 0;
+    for layout in LAYOUTS {
+        for seed in [3, 11, 19] {
+            let what = format!("{layout:?} seed {seed}");
+            let world = World::random(seed, layout);
+            let (ran, figures) = watched(&world.options(), &GO);
+            ran.unwrap_or_else(|e| panic!("{what}: {e}"));
+            let figures = figures.finish();
+            world.assert_patched(&what);
+            assert_eq!(told_of(&figures), new_files_of(&world.patch), "{what}");
+            in_pieces += figures.told.iter().filter(|told| told.figures > 3).count();
+        }
+    }
+    assert!(in_pieces > 5, "only {in_pieces} files were built in more than two pieces");
+}
+
+/// A run that goes on after a pause keeps the files that were finished and says nothing of
+/// their bytes, and builds the rest, the one it was building included, each from none.
+#[test]
+fn run_that_goes_on_the_safe_way_tells_of_each_file_it_builds_from_none() {
+    let mut partway = 0;
+    for (layout, seed) in [(Layout::Table, 3), (Layout::PerEntry, 11)] {
+        // Paused at the first figure past none of a file, then at the second, and so on.
+        for pause_at in 1.. {
+            let what = format!("{layout:?} seed {seed}, paused at figure {pause_at}");
+            let world = World::random(seed, layout);
+            let stop = AtomicBool::new(false);
+            let mut figures = Figures::default();
+            let mut seen = 0;
+            let first = run(&world.options(), &stop, &mut |event| {
+                if let Event::FileProgress { done, .. } = event
+                    && done > 0
+                {
+                    seen += 1;
+                    stop.store(seen == pause_at, Ordering::Relaxed);
+                }
+                figures.see(&event);
+            });
+            if first.is_ok() {
+                assert!(seen < pause_at, "{what}: the pause was not taken");
+                break;
+            }
+            assert!(matches!(first, Err(Error::Stopped)), "{what}: {first:?}");
+            let (before, cut) = figures.cut_short();
+            let cut = cut.unwrap_or_else(|| panic!("{what}: paused with no file being built"));
+            partway += usize::from(cut.done < cut.total);
+
+            let (ran, figures) = watched(&world.options(), &GO);
+            ran.unwrap_or_else(|e| panic!("{what}, continued: {e}"));
+            let figures = figures.finish();
+            world.assert_patched(&format!("{what}, continued"));
+
+            // The files the first run finished are kept, and only those: a file paused
+            // at its last figure is finished too. Every other file is built, and told
+            // of from none, the one that was cut short among them.
+            let mut finished: BTreeSet<String> = before.told.iter().map(|told| told.name.clone()).collect();
+            if cut.done == cut.total {
+                finished.insert(cut.name.clone());
+            }
+            let kept: BTreeSet<String> = figures.kept.iter().map(|(_, name)| name.clone()).collect();
+            assert_eq!(kept, finished, "{what}");
+            let built: BTreeSet<String> = figures.told.iter().map(|told| told.name.clone()).collect();
+            assert_eq!(built.len(), figures.told.len(), "{what}: a file was built twice");
+            assert!(built.is_disjoint(&kept), "{what}: kept and built as well");
+            let all: BTreeSet<String> = built.union(&kept).cloned().collect();
+            let expected: BTreeSet<String> = new_files_of(&world.patch).into_iter().map(|(name, _)| name).collect();
+            assert_eq!(all, expected, "{what}");
+            assert_eq!(built.contains(&cut.name), cut.done < cut.total, "{what}: {}", cut.name);
+        }
+    }
+    assert!(partway > 0, "no pause came while a file was partway");
+}
+
+/// An empty new file has no bytes to tell of. One that the patch builds is not named at
+/// all, and neither is an empty file that the patch creates, which no step builds; one
+/// that is in place already is named, as every file in place is, at 0 of 0.
+#[test]
+fn empty_file_is_told_of_at_none_of_none_where_it_is_named() {
+    let temp = tempfile::tempdir().unwrap();
+    let install = temp.path().join("Maple");
+    fs::create_dir_all(install.join("Data")).unwrap();
+    fs::write(install.join("MapleStory.exe"), b"exe").unwrap();
+    fs::write(install.join("Data/InPlace.wz"), b"").unwrap();
+    fs::write(install.join("Data/Shrinks.wz"), b"to be emptied").unwrap();
+    let patch = temp.path().join("empty.patch");
+    PatchBuilder::new(Layout::Table)
+        .original(r"Data\InPlace.wz", b"")
+        .original(r"Data\Shrinks.wz", b"to be emptied")
+        .rebuild(r"Data\InPlace.wz", b"", b"", &[])
+        .rebuild(r"Data\Shrinks.wz", b"to be emptied", b"", &[Op::Literal(Vec::new())])
+        .create(r"Data\Created.wz", b"")
+        .create(r"Data\Other.wz", b"not empty")
+        .write(&patch);
+
+    let (ran, figures) = watched(&support::options(&install, &patch), &GO);
+    assert_eq!(ran.unwrap().files_changed, 2);
+    let figures = figures.finish();
+    let told: Vec<(&str, u64, u64)> =
+        figures.told.iter().map(|told| (told.name.as_str(), told.done, told.total)).collect();
+    assert_eq!(told, [(r"Data\InPlace.wz", 0, 0), (r"Data\Other.wz", 9, 9)]);
+    for name in ["InPlace.wz", "Shrinks.wz"] {
+        assert_eq!(fs::read(install.join("Data").join(name)).unwrap(), b"", "{name}");
+    }
 }
 
 #[cfg(windows)]

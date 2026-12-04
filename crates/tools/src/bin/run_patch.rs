@@ -164,7 +164,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "          drive: {file_system}, a read far away takes {seek_ms:?} ms, slow: {slow}; \
                  {readers} readers, {checkers} checkers, past the file cache: {unbuffered}"
                 ),
-                Event::Progress { .. } => {}
+                // What the patch does is of no use to a run that only tries the patch out.
+                Event::Progress { .. } | Event::FileProgress { .. } | Event::Plan(_) => {}
             }
         });
         finished.store(true, Ordering::Relaxed);

@@ -10,7 +10,7 @@ use mfp_engine::container::PatchFile;
 use mfp_engine::plan::{self, Layout};
 use mfp_engine::stage::{self, Dirs};
 use mfp_engine::{Error, Event};
-use support::{GO, LAYOUTS, World, note_placed, run};
+use support::{GO, LAYOUTS, World, moment, note_placed, run};
 
 #[test]
 fn random_patches_produce_exactly_the_expected_install() {
@@ -44,7 +44,7 @@ fn pausing_at_any_moment_and_continuing_ends_in_the_expected_install() {
                 // The files named as placed, over all the runs it takes.
                 let mut placed = Vec::new();
                 let first = run(&world.options(), &stop, &mut |event| {
-                    events += 1;
+                    events += usize::from(moment(&event));
                     if events == pause_at {
                         stop.store(true, Ordering::Relaxed);
                     }
