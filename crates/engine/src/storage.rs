@@ -6,6 +6,9 @@
 //! The settings for an SSD were measured on an NVMe drive. Which settings are best on a hard
 //! disk has not been measured yet, so what is chosen for one is cautious, is reported, and
 //! can be overridden.
+//!
+//! Which of the two a drive is, is told from what Windows says of it and, where Windows
+//! does not say that it is an SSD, from how long reads far apart in a large file take.
 
 use std::fs::{self, File};
 use std::io;
@@ -29,7 +32,7 @@ const PROBE_READS: u64 = 20;
 /// is a whole number of sectors on every drive in use.
 const PROBE_READ: usize = 4096;
 /// A drive whose reads at places far apart take longer than this has to move something to
-/// get there. An SSD answers in about 0.2 ms, a hard disk in 8 ms or more.
+/// get there. An SSD at rest answers in about 0.2 ms, a hard disk in 8 ms or more.
 const SLOW_SEEK_MS: f64 = 2.0;
 
 /// Who decides how the drive is read.
@@ -63,8 +66,11 @@ pub struct Volume {
     /// The median time of a read at a place far from the last one, in milliseconds. `None`
     /// when it was not measured.
     pub seek_ms: Option<f64>,
-    /// Whether the drive takes so long to get from one place to another that it is read
-    /// the cautious way.
+    /// What Windows says of the drive: whether it has to move something to get from one
+    /// place to another. A hard disk has, an SSD has not. `None` when Windows does not say,
+    /// as of many drives behind USB, a RAID controller or a network.
+    pub seek_penalty: Option<bool>,
+    /// Whether the drive is read the cautious way, for what the two above say of it.
     pub slow: bool,
 }
 
@@ -83,7 +89,21 @@ impl Volume {
 /// without one, or when it cannot be read, the drive is taken to be fast.
 pub fn look(dir: &Path, sample: Option<&Path>) -> Volume {
     let seek_ms = sample.and_then(seek_time);
-    Volume { file_system: file_system(dir), seek_ms, slow: seek_ms.is_some_and(|ms| ms > SLOW_SEEK_MS) }
+    let seek_penalty = seek_penalty(dir);
+    Volume { file_system: file_system(dir), seek_ms, seek_penalty, slow: travels(seek_penalty, seek_ms) }
+}
+
+/// Whether a drive is taken to travel between places, from what Windows says of it and from
+/// how long its reads far apart took.
+///
+/// The time alone misleads on a drive that is busy. An NVMe drive to which another program
+/// was writing a folder of 60 GiB took 2.9 ms where it takes 0.2 ms at rest, and was read as
+/// a hard disk is. A run may well find the drive busy: the patch file has often only just
+/// been downloaded to it. So a drive of which Windows says that it has nothing to move is
+/// read the fast way however long it took. Where Windows says that it has, or says nothing,
+/// the time decides as it did before Windows was asked.
+fn travels(seek_penalty: Option<bool>, seek_ms: Option<f64>) -> bool {
+    seek_penalty != Some(false) && seek_ms.is_some_and(|ms| ms > SLOW_SEEK_MS)
 }
 
 /// How the files on a drive are read.
@@ -214,12 +234,99 @@ fn file_system(_dir: &Path) -> String {
     String::new()
 }
 
+/// What Windows says of the drive `dir` is on: whether it has to move something to get from
+/// one place to another. Nothing when Windows does not say.
+///
+/// The volume is opened without any right of access. That is enough to ask, takes no
+/// rights of an administrator, and reads nothing from the drive.
+#[cfg(windows)]
+fn seek_penalty(dir: &Path) -> Option<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+
+    let path = crate::wide::to_wide(dir);
+    // The root of the volume is no longer than the full form of the path it is found from.
+    let mut root = vec![0u16; path.len() + 260];
+    // The name Windows keeps for a volume, `\\?\Volume{...}\`, takes 50 units with its zero.
+    let mut name = [0u16; 64];
+    // SAFETY: `path` ends in a zero, and so does `root` once it is written. Both buffers are
+    // passed with their true lengths and outlive the calls.
+    let named = unsafe {
+        GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
+            && GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32) != 0
+    };
+    // A share on another PC has no such name, and there is no drive of this PC to ask.
+    if !named {
+        return None;
+    }
+    // With the backslash at its end the name is that of the top folder. Without it, it is
+    // that of the volume.
+    let name = crate::wide::from_wide(&name);
+    let volume = fs::OpenOptions::new().access_mode(0).open(name.trim_end_matches('\\')).ok()?;
+
+    let question = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    // A buffer of 32-bit numbers is aligned for the answer, which is three of them long.
+    let mut answer = [0u32; 4];
+    let mut returned = 0u32;
+    // SAFETY: the handle is open for as long as `volume` lives, the question is a whole
+    // structure, and the answer is written into a buffer of the length that is passed.
+    let answered = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            std::ptr::from_ref(&question).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            answer.as_mut_ptr().cast(),
+            size_of_val(&answer) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    if !answered {
+        return None;
+    }
+    let bytes: Vec<u8> = answer.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    penalty_in(&bytes[..(returned as usize).min(bytes.len())])
+}
+
+#[cfg(not(windows))]
+fn seek_penalty(_dir: &Path) -> Option<bool> {
+    None
+}
+
+/// Reads what Windows answers about the seek penalty (`DEVICE_SEEK_PENALTY_DESCRIPTOR`): a
+/// version, the size of the answer, and the one byte that says it.
+///
+/// An answer that is cut short says nothing, and neither does one that states a size too
+/// small to hold that byte: a driver that answers with nothing but zeros has not said that
+/// the drive is an SSD.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn penalty_in(answer: &[u8]) -> Option<bool> {
+    const SIZE_AT: usize = 4;
+    const SAID_AT: usize = 8;
+    let size = u32::from_ne_bytes(answer.get(SIZE_AT..SIZE_AT + 4)?.try_into().ok()?);
+    if size as usize <= SAID_AT {
+        return None;
+    }
+    answer.get(SAID_AT).map(|said| *said != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A drive of which Windows says nothing, whose reads far apart took `seek_ms`.
     fn volume(seek_ms: Option<f64>) -> Volume {
-        Volume { file_system: "NTFS".into(), seek_ms, slow: seek_ms.is_some_and(|ms| ms > SLOW_SEEK_MS) }
+        Volume { file_system: "NTFS".into(), seek_ms, seek_penalty: None, slow: travels(None, seek_ms) }
     }
 
     #[test]
@@ -231,6 +338,60 @@ mod tests {
         for seek_ms in [2.01, 8.0, 15.0] {
             assert_eq!(Profile::for_volume(&volume(Some(seek_ms))), Profile::slow(), "{seek_ms}");
         }
+    }
+
+    #[test]
+    fn drive_that_windows_says_has_nothing_to_move_is_never_read_the_cautious_way() {
+        // An SSD that was not timed, one at rest, one that was busy writing when it was
+        // timed, and one so busy that it took as long as a hard disk does.
+        for seek_ms in [None, Some(0.2), Some(2.85), Some(40.0)] {
+            assert!(!travels(Some(false), seek_ms), "{seek_ms:?}");
+        }
+        // Where Windows says that the drive has something to move, or says nothing, the
+        // time decides, and a drive that was not timed is taken to be fast.
+        for said in [Some(true), None] {
+            for (seek_ms, slow) in
+                [(None, false), (Some(0.2), false), (Some(2.0), false), (Some(2.85), true), (Some(12.0), true)]
+            {
+                assert_eq!(travels(said, seek_ms), slow, "{said:?} {seek_ms:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn answer_about_the_seek_penalty_is_read_only_when_it_is_whole() {
+        let answer =
+            |size: u32, said: u8| -> Vec<u8> { [12u32.to_ne_bytes(), size.to_ne_bytes(), [said, 0, 0, 0]].concat() };
+        assert_eq!(penalty_in(&answer(12, 0)), Some(false));
+        assert_eq!(penalty_in(&answer(12, 1)), Some(true));
+        assert_eq!(penalty_in(&answer(12, 0xFF)), Some(true));
+        // The byte that says it is the last one an answer needs.
+        assert_eq!(penalty_in(&answer(9, 1)[..9]), Some(true));
+        // Cut short before that byte, or not there at all.
+        assert_eq!(penalty_in(&answer(12, 0)[..8]), None);
+        assert_eq!(penalty_in(&answer(12, 0)[..3]), None);
+        assert_eq!(penalty_in(&[]), None);
+        // Nothing but zeros, and a size that ends before the byte: no answer in either.
+        assert_eq!(penalty_in(&[0u8; 12]), None);
+        assert_eq!(penalty_in(&answer(8, 0)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_is_asked_about_the_drive_of_a_real_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        // Whether Windows answers depends on the drive the tests run on. What it says is
+        // the same each time, and is what a look at the drive passes on.
+        let said = seek_penalty(dir.path());
+        assert_eq!(seek_penalty(dir.path()), said);
+        let found = look(dir.path(), None);
+        assert_eq!(found.seek_penalty, said);
+        // Nothing was timed, so the drive is taken to be fast whatever Windows said.
+        assert!(!found.slow);
+        // A file on the drive is asked about as well as a folder is.
+        let file = dir.path().join("file.bin");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(seek_penalty(&file), said);
     }
 
     #[test]
@@ -276,7 +437,7 @@ mod tests {
         let found = look(dir.path(), Some(&large));
         let seek_ms = found.seek_ms.expect("a file of the least length was not timed");
         assert!(seek_ms >= 0.0 && seek_ms.is_finite(), "{seek_ms}");
-        assert_eq!(found.slow, seek_ms > SLOW_SEEK_MS);
+        assert_eq!(found.slow, travels(found.seek_penalty, Some(seek_ms)));
         // One byte less and there is nothing to time.
         File::options().write(true).open(&large).unwrap().set_len(PROBE_MIN_LEN - 1).unwrap();
         assert_eq!(look(dir.path(), Some(&large)).seek_ms, None);
@@ -293,7 +454,12 @@ mod tests {
 
     #[test]
     fn immediate_way_may_begin_on_ntfs_and_on_nothing_else() {
-        let on = |file_system: &str| Volume { file_system: file_system.into(), seek_ms: None, slow: false };
+        let on = |file_system: &str| Volume {
+            file_system: file_system.into(),
+            seek_ms: None,
+            seek_penalty: None,
+            slow: false,
+        };
         assert!(on("NTFS").takes_immediate() && on("ntfs").takes_immediate());
         // Not where no journal keeps a rename whole, and not where the name is unknown.
         for other in ["exFAT", "FAT32", "FAT", "ReFS", "UDF", "NTFS5", ""] {

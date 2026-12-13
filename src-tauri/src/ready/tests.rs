@@ -334,7 +334,12 @@ fn the_immediate_way_has_the_room_the_usual_way_is_short_of_only_on_a_drive_that
 
 #[test]
 fn the_immediate_way_is_not_begun_on_a_drive_that_is_not_ntfs_and_the_safe_way_is() {
-    let drive = |file_system: &str| Volume { file_system: file_system.to_owned(), seek_ms: None, slow: false };
+    let drive = |file_system: &str| Volume {
+        file_system: file_system.to_owned(),
+        seek_ms: None,
+        seek_penalty: None,
+        slow: false,
+    };
     let refused = |file_system: &str, way: Way| drive_refuses(&drive(file_system), way);
     for way in [SAFE, IMMEDIATE, PINNED] {
         assert!(refused("NTFS", way).is_none() && refused("ntfs", way).is_none(), "{way:?}");
@@ -362,7 +367,10 @@ const FREE: u64 = 20 << 30;
 
 /// A drive with [`FREE`] free, of the file system `file_system`, for [`look_by`].
 fn stand_in_drive(file_system: &'static str) -> impl Fn(&Path) -> (Option<u64>, Volume) {
-    move |_| (Some(FREE), Volume { file_system: file_system.to_owned(), seek_ms: None, slow: false })
+    move |_| {
+        let drive = Volume { file_system: file_system.to_owned(), seek_ms: None, seek_penalty: None, slow: false };
+        (Some(FREE), drive)
+    }
 }
 
 /// The line for the room, of what a look found.

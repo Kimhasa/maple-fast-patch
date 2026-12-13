@@ -15,7 +15,7 @@ use mfp_engine::apply;
 use mfp_engine::container::PatchFile;
 use mfp_engine::plan::{self, Layout, Plan};
 use mfp_engine::stage::{self, Checked, Dirs};
-use mfp_engine::storage::{Choice, Profile};
+use mfp_engine::storage::{self, Choice, Profile};
 use mfp_engine::{Error, Event, Options};
 use support::{Figures, GO, LAYOUTS, Op, PatchBuilder, Rng, copy, files_under, on_disk, run};
 
@@ -755,8 +755,9 @@ fn run_says_how_it_reads_the_drive_and_follows_the_choice_made_for_it() {
         let mut told = Vec::new();
         let outcome = run(&options, &GO, &mut |event| match event {
             Event::Stage(_) => stages += 1,
-            Event::Storage { file_system, seek_ms, slow, readers, checkers, unbuffered } => {
-                told.push((file_system, seek_ms, slow, Profile { readers, checkers, unbuffered }, stages));
+            Event::Storage { file_system, seek_ms, seek_penalty, slow, readers, checkers, unbuffered } => {
+                let found = (seek_ms, seek_penalty, slow);
+                told.push((file_system, found, Profile { readers, checkers, unbuffered }, stages));
             }
             _ => {}
         })
@@ -764,9 +765,11 @@ fn run_says_how_it_reads_the_drive_and_follows_the_choice_made_for_it() {
         assert_eq!((outcome.files_changed, outcome.immediate), (4, false), "{what}");
         case.assert_install_patched(&what);
 
-        // Said once, after the patch file was read and before the game files are.
-        let [(file_system, seek_ms, slow, profile, stages_before)] = &told[..] else { panic!("{what}: {told:?}") };
-        assert_eq!((*seek_ms, *slow), (None, false), "{what}");
+        // Said once, after the patch file was read and before the game files are. What
+        // Windows says of the drive is passed on as it was said.
+        let [(file_system, found, profile, stages_before)] = &told[..] else { panic!("{what}: {told:?}") };
+        let said = storage::look(&case.install, None).seek_penalty;
+        assert_eq!(*found, (None, said, false), "{what}");
         assert_eq!(*profile, expected, "{what}");
         assert_eq!(*stages_before, 1, "{what}");
         assert!(cfg!(not(windows)) || !file_system.is_empty(), "{what}: the file system has no name");

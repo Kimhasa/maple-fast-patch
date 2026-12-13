@@ -623,7 +623,7 @@ mod tests {
             "step VerifyInstall",
             "done, 718 file(s) changed, replaced as they were built",
             "space needed 37151318016 bytes, available 16965120000 bytes",
-            "storage NTFS, seek 0.12 ms, fast: 8 readers, 4 checkers, buffered",
+            "storage NTFS, seek 0.12 ms, no seek penalty, fast: 8 readers, 4 checkers, buffered",
             "maintenance underway until 10:00: 11/26(목) ver1.2.422 클라이언트 패치(04:00~10:00)",
             "[test] the folder is at 1208, minor 2: it holds what a minor patch starts from",
             "check failed: download failed (HTTP 503): unexpected answer",

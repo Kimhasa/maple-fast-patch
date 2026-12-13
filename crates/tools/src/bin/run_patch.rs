@@ -160,9 +160,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     )
                 }
                 Event::Restored(how) => println!("          put back an interrupted apply first ({how:?})"),
-                Event::Storage { file_system, seek_ms, slow, readers, checkers, unbuffered } => println!(
-                    "          drive: {file_system}, a read far away takes {seek_ms:?} ms, slow: {slow}; \
-                 {readers} readers, {checkers} checkers, past the file cache: {unbuffered}"
+                Event::Storage { file_system, seek_ms, seek_penalty, slow, readers, checkers, unbuffered } => println!(
+                    "          drive: {file_system}, a read far away takes {seek_ms:?} ms, Windows says of a seek \
+                 penalty {seek_penalty:?}, slow: {slow}; {readers} readers, {checkers} checkers, past the file \
+                 cache: {unbuffered}"
                 ),
                 // What the patch does is of no use to a run that only tries the patch out.
                 Event::Progress { .. } | Event::FileProgress { .. } | Event::Plan(_) => {}

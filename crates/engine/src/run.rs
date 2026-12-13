@@ -91,7 +91,15 @@ pub enum Event {
     Restored(Leftover),
     /// What was found out about the drive the game is on, and how it is read because of
     /// that. Sent once, before the game files are checked. See [`storage`].
-    Storage { file_system: String, seek_ms: Option<f64>, slow: bool, readers: usize, checkers: usize, unbuffered: bool },
+    Storage {
+        file_system: String,
+        seek_ms: Option<f64>,
+        seek_penalty: Option<bool>,
+        slow: bool,
+        readers: usize,
+        checkers: usize,
+        unbuffered: bool,
+    },
     /// What the patch file does, as the run read it once the file was whole and checked:
     /// every file it writes with its checksum and length, and every file it starts from
     /// with the checksum that one must have. Sent once, before the game files are checked.
@@ -664,6 +672,7 @@ fn look_at_drive(
     on_event(Event::Storage {
         file_system: volume.file_system.clone(),
         seek_ms: volume.seek_ms,
+        seek_penalty: volume.seek_penalty,
         slow: volume.slow,
         readers: profile.readers,
         checkers: profile.checkers,

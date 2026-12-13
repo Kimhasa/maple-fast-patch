@@ -1143,12 +1143,19 @@ impl Reporter {
                 self.log(&format!("space needed {needed} bytes, available {available} bytes"));
             }
             Event::Restored(_) => self.log("restored the install folder after an interrupted apply"),
-            Event::Storage { file_system, seek_ms, slow, readers, checkers, unbuffered } => {
+            Event::Storage { file_system, seek_ms, seek_penalty, slow, readers, checkers, unbuffered } => {
                 let seek = seek_ms.map_or("seek not measured".to_owned(), |ms| format!("seek {ms:.2} ms"));
+                // What Windows says of the drive, which outweighs the time where it says
+                // that the drive is an SSD.
+                let penalty = match seek_penalty {
+                    Some(true) => "seek penalty",
+                    Some(false) => "no seek penalty",
+                    None => "seek penalty not told",
+                };
                 let (kind, reads) =
                     (if *slow { "slow" } else { "fast" }, if *unbuffered { "unbuffered" } else { "buffered" });
                 self.log(&format!(
-                    "storage {file_system}, {seek}, {kind}: {readers} readers, {checkers} checkers, {reads}"
+                    "storage {file_system}, {seek}, {penalty}, {kind}: {readers} readers, {checkers} checkers, {reads}"
                 ));
                 let (file_system, seek_ms, readers, checkers) = (file_system.clone(), *seek_ms, *readers, *checkers);
                 self.measure.storage = Some(Storage { file_system, seek_ms, readers, checkers });
@@ -1726,7 +1733,12 @@ mod tests {
         // What a run of it needs, as the look is told it, on an NTFS drive with 20 GB free.
         let room = |_: &Site, _: &Path, _: &Path| Some(mfp_engine::run::Room { safe: u64::MAX, immediate: 1 });
         let drive = |_: &Path| {
-            let ntfs = mfp_engine::storage::Volume { file_system: "NTFS".to_owned(), seek_ms: None, slow: false };
+            let ntfs = mfp_engine::storage::Volume {
+                file_system: "NTFS".to_owned(),
+                seek_ms: None,
+                seek_penalty: None,
+                slow: false,
+            };
             (Some(20 << 30), ntfs)
         };
         let look = |site: &Site| crate::ready::look_by(site, false, false, &room, &drive);
