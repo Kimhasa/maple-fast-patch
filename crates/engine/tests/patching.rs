@@ -1105,3 +1105,133 @@ fn files_of_an_apply_that_failed_are_not_named_as_placed() {
     assert_eq!(fs::read(&first).unwrap(), b"the first new file");
     assert_eq!(fs::read(&second).unwrap(), b"the second new file");
 }
+
+/// A file that an entry writes is read for one thing only, to find that it already is the
+/// new version. One of another length than the new file cannot be that, and is replaced
+/// without a byte of it having been read. What a rebuild copies from is read to the end,
+/// whatever its length.
+#[test]
+fn file_of_another_length_than_its_new_version_is_replaced_without_being_read() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    const OLD_LONGER: &[u8] = b"an old file, longer than the new one";
+    const NEW_LONGER: &[u8] = b"the new, shorter one";
+    const OLD_SAME: &[u8] = b"old, as long as new";
+    const NEW_SAME: &[u8] = b"new, as long as old";
+    const DONE: &[u8] = b"the new one, in place";
+    const OLD_BUILT: &[u8] = b"0123456789abcdefghij";
+    const NEW_BUILT: &[u8] = b"abcde+01234";
+    const OLD_FRESH: &[u8] = b"not copied from";
+    const NEW_FRESH: &[u8] = b"all of it new";
+    assert!(OLD_LONGER.len() != NEW_LONGER.len() && OLD_SAME.len() == NEW_SAME.len());
+    assert!(OLD_BUILT.len() != NEW_BUILT.len() && OLD_FRESH.len() != NEW_FRESH.len());
+
+    for layout in LAYOUTS {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("Maple");
+        fs::create_dir_all(install.join("Data")).unwrap();
+        fs::write(install.join("MapleStory.exe"), b"exe").unwrap();
+        // Replaced whole: by a shorter file, by one of the same length, and a file that
+        // already is the new one.
+        fs::write(install.join("Data/Longer.wz"), OLD_LONGER).unwrap();
+        fs::write(install.join("Data/Same.wz"), OLD_SAME).unwrap();
+        fs::write(install.join("Data/Done.wz"), DONE).unwrap();
+        // Rebuilt: out of itself into a file of another length, and out of nothing that is
+        // on the drive.
+        fs::write(install.join("Data/Built.wz"), OLD_BUILT).unwrap();
+        fs::write(install.join("Data/Fresh.wz"), OLD_FRESH).unwrap();
+
+        let patch = temp.path().join("00001to00002.patch");
+        PatchBuilder::new(layout)
+            .original(r"Data\Built.wz", OLD_BUILT)
+            .create(r"Data\Longer.wz", NEW_LONGER)
+            .create(r"Data\Same.wz", NEW_SAME)
+            .create(r"Data\Done.wz", DONE)
+            .rebuild(
+                r"Data\Built.wz",
+                OLD_BUILT,
+                NEW_BUILT,
+                &[
+                    Op::Copy(r"Data\Built.wz".into(), 10, 5),
+                    Op::Literal(b"+".to_vec()),
+                    Op::Copy(r"Data\Built.wz".into(), 0, 5),
+                ],
+            )
+            .rebuild(r"Data\Fresh.wz", OLD_FRESH, NEW_FRESH, &[Op::Literal(NEW_FRESH.to_vec())])
+            .write(&patch);
+
+        // The check reads what is copied from and what is as long as its new version.
+        let opened = PatchFile::open(&patch).unwrap();
+        let plan = plan::scan(&opened, &GO).unwrap();
+        let read = Mutex::new(BTreeMap::new());
+        let checked = stage::check_originals(&plan, &install, &GO, &|name, bytes| {
+            *read.lock().unwrap().entry(name.to_owned()).or_insert(0u64) += bytes;
+        })
+        .unwrap();
+        let read: Vec<(String, u64)> = read.into_inner().unwrap().into_iter().collect();
+        let whole = |name: &str, contents: &[u8]| (name.to_owned(), contents.len() as u64);
+        assert_eq!(
+            read,
+            [whole(r"Data\Built.wz", OLD_BUILT), whole(r"Data\Done.wz", DONE), whole(r"Data\Same.wz", OLD_SAME)],
+            "{layout:?}"
+        );
+        assert_eq!(checked.up_to_date, BTreeSet::from([r"Data\Done.wz".to_owned()]), "{layout:?}");
+        drop(opened);
+
+        // A run reads the same files, counts no others, and leaves every file as the patch
+        // says, those it did not read among them.
+        let (mut now, mut named, mut counted) = (None, Vec::new(), None);
+        let outcome = run(&support::options(&install, &patch), &GO, &mut |event| match event {
+            Event::Stage(stage) => now = Some(stage),
+            Event::File(name) if now == Some(Stage::VerifyInstall) => named.push(name),
+            Event::Progress { done, total } if now == Some(Stage::VerifyInstall) => counted = Some((done, total)),
+            _ => {}
+        })
+        .unwrap_or_else(|e| panic!("{layout:?}: {e}"));
+        named.sort();
+        assert_eq!(named, [r"Data\Built.wz", r"Data\Done.wz", r"Data\Same.wz"], "{layout:?}");
+        let bytes = (OLD_BUILT.len() + DONE.len() + OLD_SAME.len()) as u64;
+        assert_eq!(counted, Some((bytes, bytes)), "{layout:?}");
+        assert_eq!(outcome.files_changed, 4, "{layout:?}");
+        for (name, contents) in [
+            ("Longer.wz", NEW_LONGER),
+            ("Same.wz", NEW_SAME),
+            ("Done.wz", DONE),
+            ("Built.wz", NEW_BUILT),
+            ("Fresh.wz", NEW_FRESH),
+        ] {
+            assert_eq!(fs::read(install.join("Data").join(name)).unwrap(), contents, "{layout:?} {name}");
+        }
+    }
+}
+
+/// How a drive is read does not depend on which files there is reason to read. It is timed
+/// in the largest file the patch names, also where that file is replaced whole by one of
+/// another length and is itself never read.
+#[test]
+fn drive_is_timed_in_a_large_file_that_is_itself_not_read() {
+    // The least length a file is timed at.
+    const LARGE: u64 = 64 << 20;
+    let temp = tempfile::tempdir().unwrap();
+    let install = temp.path().join("Maple");
+    fs::create_dir_all(install.join("Data")).unwrap();
+    fs::write(install.join("MapleStory.exe"), b"exe").unwrap();
+    // Only the length is set, which takes no time.
+    fs::File::create(install.join("Data/Large.wz")).unwrap().set_len(LARGE).unwrap();
+    let patch = temp.path().join("00001to00002.patch");
+    PatchBuilder::new(Layout::Table).create(r"Data\Large.wz", b"small now").write(&patch);
+
+    let (mut verifying, mut read, mut timed) = (false, Vec::new(), None);
+    let outcome = run(&support::options(&install, &patch), &GO, &mut |event| match event {
+        Event::Stage(stage) => verifying = stage == Stage::VerifyInstall,
+        Event::File(name) if verifying => read.push(name),
+        Event::Storage { seek_ms, .. } => timed = Some(seek_ms),
+        _ => {}
+    })
+    .unwrap();
+    assert!(read.is_empty(), "read without reason: {read:?}");
+    assert!(matches!(timed, Some(Some(ms)) if ms.is_finite()), "the drive was not timed: {timed:?}");
+    assert_eq!(outcome.files_changed, 1);
+    assert_eq!(fs::read(install.join("Data/Large.wz")).unwrap(), b"small now");
+}

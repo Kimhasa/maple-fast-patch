@@ -69,8 +69,10 @@ impl Checked {
     }
 }
 
-/// Files [`check_originals`] will read, with their sizes, for progress reporting.
-pub(crate) fn originals_to_check(plan: &Plan, install: &Path) -> Vec<(String, u64)> {
+/// Every file in the install folder that the plan writes or copies from, with its size,
+/// whether [`check_originals`] reads it or not. The largest of them is where a run times
+/// the drive: how a drive is read must not depend on which files there is reason to read.
+pub(crate) fn originals_named(plan: &Plan, install: &Path) -> Vec<(String, u64)> {
     let mut names = BTreeSet::new();
     for entry in &plan.entries {
         if matches!(entry.action, Action::Create { len, .. } if len > 0) {
@@ -82,6 +84,37 @@ pub(crate) fn originals_to_check(plan: &Plan, install: &Path) -> Vec<(String, u6
         }
     }
     files_present(names, install)
+}
+
+/// Files [`check_originals`] will read, with their sizes.
+fn originals_to_check(plan: &Plan, install: &Path) -> Vec<(String, u64)> {
+    originals_worth_reading(plan, originals_named(plan, install))
+}
+
+/// Those of `named`, the files of [`originals_named`], that there is reason to read.
+///
+/// A file that a rebuild copies from is read to the end: it has to be the very file the
+/// patch was made for. A file that an entry writes is read for one thing only, to find that
+/// it already is the new version and need not be built. A file of another length than the
+/// new one cannot be that, and its length says so without a byte of it being read. A patch
+/// that replaces large files whole, as the small patches between versions do, is spared
+/// reading every one of them.
+pub(crate) fn originals_worth_reading(plan: &Plan, named: Vec<(String, u64)>) -> Vec<(String, u64)> {
+    let mut copied_from = BTreeSet::new();
+    // Each name that is written, with the length of its new file.
+    let mut promised = BTreeSet::new();
+    for entry in &plan.entries {
+        if let Action::Rebuild { sources, .. } = &entry.action {
+            copied_from.extend(sources.iter().map(String::as_str));
+        }
+        if let Some(print) = Fingerprint::promised(entry) {
+            promised.insert((entry.name.as_str(), print.len));
+        }
+    }
+    named
+        .into_iter()
+        .filter(|(name, len)| copied_from.contains(name.as_str()) || promised.contains(&(name.as_str(), *len)))
+        .collect()
 }
 
 /// Those of `names` that are files under `root`, with their sizes, in the order given.
@@ -254,5 +287,70 @@ pub fn fingerprint_all(
     match failure.into_inner().unwrap() {
         Some(err) => Err(err),
         None => Ok(found.into_inner().unwrap()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create(name: &str, len: u64) -> plan::Entry {
+        plan::Entry { name: name.to_owned(), action: Action::Create { len, crc: 1 } }
+    }
+
+    fn rebuild(name: &str, new_len: u64, sources: &[&str]) -> plan::Entry {
+        let sources = sources.iter().map(|source| (*source).to_owned()).collect();
+        plan::Entry { name: name.to_owned(), action: Action::Rebuild { old_crc: None, new_crc: 2, new_len, sources } }
+    }
+
+    /// The names of the files that are read where the folder holds `named`.
+    fn read(entries: &[plan::Entry], named: &[(&str, u64)]) -> Vec<String> {
+        let plan = Plan {
+            layout: Layout::Table,
+            originals: BTreeMap::new(),
+            entries: entries.to_vec(),
+            contents_len: 0,
+            reach: BTreeMap::new(),
+        };
+        let named = named.iter().map(|(name, len)| ((*name).to_owned(), *len)).collect();
+        originals_worth_reading(&plan, named).into_iter().map(|(name, _)| name).collect()
+    }
+
+    #[test]
+    fn file_is_read_when_it_is_copied_from_or_is_as_long_as_its_new_version() {
+        let entries = [
+            create("Whole.dll", 100),
+            create("WholeAndCopied.wz", 100),
+            rebuild("Rebuilt.wz", 500, &["Rebuilt.wz", "WholeAndCopied.wz", "Only.wz"]),
+            rebuild("FromOthers.wz", 300, &["Only.wz"]),
+        ];
+        // No file is as long as its new version: only what is copied from is read.
+        let old =
+            [("FromOthers.wz", 299), ("Only.wz", 1), ("Rebuilt.wz", 400), ("Whole.dll", 90), ("WholeAndCopied.wz", 7)];
+        assert_eq!(read(&entries, &old), ["Only.wz", "Rebuilt.wz", "WholeAndCopied.wz"]);
+        // Every file is: any of them may be the new version already, and all are read.
+        let new = [
+            ("FromOthers.wz", 300),
+            ("Only.wz", 1),
+            ("Rebuilt.wz", 500),
+            ("Whole.dll", 100),
+            ("WholeAndCopied.wz", 100),
+        ];
+        assert_eq!(read(&entries, &new), ["FromOthers.wz", "Only.wz", "Rebuilt.wz", "Whole.dll", "WholeAndCopied.wz"]);
+        // One byte more or less is another length.
+        for len in [99, 101] {
+            assert!(read(&entries, &[("Whole.dll", len)]).is_empty(), "{len}");
+        }
+    }
+
+    #[test]
+    fn file_is_held_against_the_length_of_its_own_new_version_and_no_other() {
+        // A file as long as the new version of another file is not read for that.
+        let entries = [create("A.dll", 100), create("B.dll", 200)];
+        assert!(read(&entries, &[("A.dll", 200), ("B.dll", 100)]).is_empty());
+        assert_eq!(read(&entries, &[("A.dll", 100), ("B.dll", 100)]), ["A.dll"]);
+        // An entry that writes nothing promises no length: a file it deletes is not read.
+        let entries = [plan::Entry { name: "Gone.wz".to_owned(), action: Action::Delete }];
+        assert!(read(&entries, &[("Gone.wz", 0)]).is_empty());
     }
 }

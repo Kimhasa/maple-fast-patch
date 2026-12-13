@@ -440,8 +440,11 @@ pub fn run_on_disk(
         require_room_for_certain(&patch, &plan, &dirs, to_spare, disk.free, on_event)?;
     }
 
-    let originals = stage::originals_to_check(&plan, &dirs.install);
-    let profile = look_at_drive(options.storage, &originals, &dirs, disk.file_system, on_event);
+    // The drive is timed in the largest file the patch names, and only then are the files
+    // left out that there is no reason to read.
+    let named = stage::originals_named(&plan, &dirs.install);
+    let profile = look_at_drive(options.storage, &named, &dirs, disk.file_system, on_event);
+    let originals = stage::originals_worth_reading(&plan, named);
 
     on_event(Event::Stage(Stage::VerifyInstall));
     // Only in a half-patched install folder can a file be built while what it was built

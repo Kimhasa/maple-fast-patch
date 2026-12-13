@@ -10,11 +10,11 @@ mod work;
 
 pub use build::{stage, stage_with};
 pub(crate) use build::{try_build, verify_staged};
-pub(crate) use originals::originals_to_check;
 pub use originals::{
     Checked, Fingerprint, check_originals, check_originals_except, check_originals_with, files_present, fingerprint,
     fingerprint_all,
 };
+pub(crate) use originals::{originals_named, originals_worth_reading};
 pub(crate) use size::{bytes_certain_to_build, deletes, told_by_sizes};
 pub use size::{bytes_to_build, changes_install};
 pub use work::{Dirs, half_patched};
