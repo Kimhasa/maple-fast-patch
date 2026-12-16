@@ -283,15 +283,30 @@ const restoreDiagnosis = diagnosed(restoreReport, [
   { title: "재부팅 후", answer: "확인 불가", reason: "복구 프로그램 설정에 따라 다름", tone: "" },
 ]);
 /** The live game's server with no maintenance underway and none announced. */
-const openLamp: Lamp = { open: true, extended: false, until: null, starts: null, notice: false, season: true };
+const openLamp: Lamp = {
+  open: true,
+  extended: false,
+  until: null,
+  ends: null,
+  starts: null,
+  notice: false,
+  season: true,
+};
+/** The moment that is so many hours, minutes and seconds from now, for the page to count down to. */
+const fromNow = (hours: number, minutes: number, seconds: number) =>
+  Date.now() + ((hours * 60 + minutes) * 60 + seconds) * 1000;
 /** A maintenance announced for later today, with its notice. */
 const announcedLamp: Lamp = { ...openLamp, starts: "04:00", notice: true };
 /** A maintenance announced for another day: the date comes before the time, as the end of one is written then. */
 const tomorrowLamp: Lamp = { ...openLamp, starts: "2026.11.28 04:00", notice: true };
 /** A maintenance underway, until 10:00, with its notice. */
-const closedLamp: Lamp = { ...openLamp, open: false, until: "10:00", notice: true };
+const closedLamp: Lamp = { ...openLamp, open: false, until: "10:00", ends: fromNow(2, 13, 5), notice: true };
 /** The same, extended until noon. */
-const extendedLamp: Lamp = { ...closedLamp, extended: true, until: "12:00" };
+const extendedLamp: Lamp = { ...closedLamp, extended: true, until: "12:00", ends: fromNow(1, 40, 12) };
+/** The same, extended into the next day: the longest the line says of one. */
+const overnightLamp: Lamp = { ...extendedLamp, until: "2026.11.28 12:00", ends: fromNow(10, 13, 5) };
+/** A check of the test world's channels, until ten past four. */
+const testClosedLamp: Lamp = { ...closedLamp, until: "16:10", ends: fromNow(0, 12, 30) };
 /**
  * The last patch this app applied to the live game's folder, finished at 01:19 on the 27th of
  * November by the clock of the PC the page is looked at on, whatever day that is. The line
@@ -475,8 +490,10 @@ const scripted: Record<string, Partial<SiteView>> = {
   tomorrow: { lamp: tomorrowLamp },
   maintenance: { lamp: closedLamp },
   extended: { lamp: extendedLamp },
+  // Its last seconds. Nothing is said in a browser, so what it counts down to comes and stays.
+  lastseconds: { lamp: { ...closedLamp, ends: fromNow(0, 0, 5) } },
   // Extended past the end it was given, with no new one: no time, and its notice all the same.
-  untimed: { lamp: { ...extendedLamp, until: null } },
+  untimed: { lamp: { ...extendedLamp, until: null, ends: null } },
   blocked: {
     rows: [folder, gameOpen, space, patchFile],
     status: "패치 불가",
@@ -599,6 +616,16 @@ const scripted: Record<string, Partial<SiteView>> = {
   running: {
     phase: "running",
     run: building,
+    percent: 61.5,
+    status: "새 게임 파일 생성 중",
+    button: { kind: "pause", enabled: true, primary: false },
+  },
+  // The same during a maintenance, which is when a patch is usually applied: the time until its
+  // end, and in the footer the time the patch still takes.
+  runningclosed: {
+    phase: "running",
+    run: building,
+    lamp: closedLamp,
     percent: 61.5,
     status: "새 게임 파일 생성 중",
     button: { kind: "pause", enabled: true, primary: false },
@@ -810,10 +837,10 @@ const worlds: Record<string, SiteView[]> = {
   // game's, and on the test world's page the test world's.
   recenttest: [
     { ...withPatch, ...scripted.recent },
-    { ...testWithPatch, lastPatch: testPatchedHere, lamp: { ...closedLamp, until: "16:10" } },
+    { ...testWithPatch, lastPatch: testPatchedHere, lamp: testClosedLamp },
   ],
   // A maintenance of the test world, as its board announces it, with its notice.
-  testmaintenance: [withPatch, { ...testWithPatch, lamp: { ...closedLamp, until: "16:10" } }],
+  testmaintenance: [withPatch, { ...testWithPatch, lamp: testClosedLamp }],
   // The run of `#failed`, of which the clipboard takes nothing: the button says so.
   copyfailed: [{ ...withPatch, ...scripted.failed }, testNotInstalled],
   // The test world's run failed the immediate way, after it had put new files in place for
@@ -843,10 +870,9 @@ const worlds: Record<string, SiteView[]> = {
   ],
   // Every line a ready screen can have at once, under the longest the server's line says:
   // a maintenance extended into the next day, and one announced for another day.
-  fullextended: [
-    { ...withPatch, ...scripted.full, lamp: { ...extendedLamp, until: "2026.11.28 12:00" } },
-    testNotInstalled,
-  ],
+  fullextended: [{ ...withPatch, ...scripted.full, lamp: overnightLamp }, testNotInstalled],
+  // The same beside the longest lines of the versions: what is counted down stands clear of them.
+  recentextended: [{ ...withPatch, ...scripted.recentfull, lamp: overnightLamp }, testNotInstalled],
   fulltomorrow: [{ ...withPatch, ...scripted.full, lamp: tomorrowLamp }, testNotInstalled],
   // Both clients at a seat in a PC room, each with the line that says so: each line opens the
   // page of the PC on its own client's tab, whichever tab was open there last.

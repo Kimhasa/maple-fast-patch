@@ -260,6 +260,27 @@ h1 {
   height: 24px;
   vertical-align: middle;
 }
+/* How long the maintenance underway still goes on. It stands at the top right, where a page has
+   nothing else, and ends where the rows do: beside the lines of the versions, the longest of which
+   leaves 98px before it in the smallest window. Its digits are all of one width, so that nothing
+   moves as they turn. */
+.until {
+  position: absolute;
+  top: 44px;
+  right: max(40px, calc((100% - 1120px) / 2));
+  margin: 0;
+  font-size: 14px;
+  text-align: right;
+  color: var(--label);
+}
+.until b {
+  display: block;
+  font-size: 36px;
+  font-weight: 400;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
 /* The lines of the ready screen stand at the foot of the page, under the title. In a window
    made wide they grow no longer than the page does, so that a value stays within reach of
    what it is called. */

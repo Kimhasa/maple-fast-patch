@@ -29,6 +29,9 @@ pub(crate) struct Lamp {
     /// When the maintenance underway is planned to end, as a clock shows it: `10:00`. Left
     /// out once that time has passed and the maintenance goes on.
     until: Option<String>,
+    /// The moment `until` names, for the page to count down to: in milliseconds since 1970 by
+    /// this PC's clock, which is the one the page has. There when `until` is.
+    ends: Option<i64>,
     /// When the next maintenance that is announced is planned to begin, written as `until`
     /// is: `04:00`, and on another day with its date. Only while none is underway, and only
     /// where the board has its notice.
@@ -63,7 +66,8 @@ impl Told {
     /// What is known at `now`, going by a reading of what Nexon last said: the service
     /// (`planned`) and the client's board (`notices`). `in_season` is what the board says
     /// of its operating periods, and `seen_into` whether Nexon's service lists this
-    /// client's maintenance.
+    /// client's maintenance. `now` is by Nexon's clock, and `clock` says how far this PC's
+    /// is off it.
     ///
     /// That a game can be played is only said where it can be seen: of a client the service
     /// does not list, the page is shown nothing while nothing is known to be in the way, and
@@ -77,10 +81,13 @@ impl Told {
         planned: &[notice::Planned],
         notices: &[notice::Notice],
         now: notice::Minutes,
+        clock: &Clock,
         in_season: bool,
         seen_into: bool,
     ) -> Told {
         let underway = reading.underway.as_ref();
+        // The planned end of the one underway, until that has passed.
+        let ends = underway.map(|closed| closed.ends).filter(|&ends| ends > now);
         // A maintenance that is only announced is shown with its notice on the board, and not
         // without one: the board itself is opened only for one underway.
         let next = notice::next_start(planned, notices, now)
@@ -91,6 +98,7 @@ impl Told {
                 open: false,
                 extended: false,
                 until: None,
+                ends: None,
                 starts: None,
                 notice: underway.is_some(),
                 season: false,
@@ -98,7 +106,8 @@ impl Told {
             Some(closed) => Some(Lamp {
                 open: false,
                 extended: closed.extended,
-                until: (closed.ends > now).then(|| notice::shown(closed.ends, now)),
+                until: ends.map(|ends| notice::shown(ends, now)),
+                ends: ends.map(|ends| clock.on_this_pc(ends * 60)),
                 starts: None,
                 notice: true,
                 season: true,
@@ -107,6 +116,7 @@ impl Told {
                 open: true,
                 extended: false,
                 until: None,
+                ends: None,
                 starts: next.map(|(begins, _)| notice::shown(begins, now)),
                 notice: next.is_some(),
                 season: true,
@@ -811,7 +821,7 @@ fn hold_against_clock(app: &AppHandle, site: &Site, following: &mut Following, h
     following.watch.site_block(following.blocking.block);
     let reading = following.watch.read_as_of(planned, notices, seconds, listed);
     let in_season = !board.is_some_and(|board| board.out_of_season);
-    let told = Told::at(&reading, planned, notices, now, in_season, site.inspection().is_some());
+    let told = Told::at(&reading, planned, notices, now, clock, in_season, site.inspection().is_some());
     let before = std::mem::replace(&mut *site.told.lock().unwrap(), told.clone());
     // A patch comes out during a maintenance. Whether this version of the app may still
     // patch is asked anew as one begins; see `watch_updates`.

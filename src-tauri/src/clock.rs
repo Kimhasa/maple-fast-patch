@@ -28,6 +28,9 @@ const TELLS: i64 = 1_000;
 pub(crate) struct Clock {
     /// By how many milliseconds each of them showed Nexon's clock to be ahead.
     ahead: VecDeque<i64>,
+    /// By how many milliseconds it is taken to be ahead for a moment the page counts down to;
+    /// see [`Clock::on_this_pc`].
+    settled: i64,
 }
 
 impl Clock {
@@ -48,28 +51,46 @@ impl Clock {
             self.ahead.pop_front();
         }
         self.ahead.push_back(ahead);
+        let middle = self.middle();
+        if (middle - self.settled).abs() > TELLS {
+            self.settled = middle;
+        }
     }
 
-    /// By how many milliseconds Nexon's clock is ahead of this PC's: nothing until an answer
-    /// has shown it, and nothing while the two agree as far as an answer can tell.
-    ///
-    /// It is the middle one of the last answers, so that one answer with a wrong time moves
-    /// nothing. Of two that is the one nearer to this PC's clock.
-    fn ahead(&self) -> i64 {
+    /// By how many milliseconds the last answers show Nexon's clock to be ahead of this PC's:
+    /// the middle one of them, so that one answer with a wrong time moves nothing. Of two that
+    /// is the one nearer to this PC's clock.
+    fn middle(&self) -> i64 {
         let mut shown: Vec<i64> = self.ahead.iter().copied().collect();
         shown.sort_unstable();
-        let ahead = match shown.as_slice() {
+        match shown.as_slice() {
             [] => 0,
             [only] => *only,
             [one, other] => *if one.abs() <= other.abs() { one } else { other },
             more => more[more.len() / 2],
-        };
+        }
+    }
+
+    /// By how many milliseconds Nexon's clock is ahead of this PC's: nothing until an answer
+    /// has shown it, and nothing while the two agree as far as an answer can tell.
+    fn ahead(&self) -> i64 {
+        let ahead = self.middle();
         if ahead.abs() <= TELLS { 0 } else { ahead }
     }
 
     /// The moment `pc` of this PC's clock, by Nexon's.
     pub(crate) fn corrected(&self, pc: i64) -> i64 {
         pc + self.ahead()
+    }
+
+    /// When this PC's clock shows the moment `at` of Nexon's, in milliseconds since 1970: for
+    /// the page, which counts down to that moment by this PC's clock.
+    ///
+    /// Every answer shows the two clocks a little further apart or closer together. A moment
+    /// that moved with each of them would make the seconds on the screen jump. So it stays
+    /// where it is until the answers put it further off than an answer can be mistaken.
+    pub(crate) fn on_this_pc(&self, at: Seconds) -> i64 {
+        (at - KOREA_AHEAD) * 1000 - self.settled
     }
 }
 
@@ -117,6 +138,42 @@ mod tests {
             }
             assert_eq!(clock.ahead(), 0, "{fast}");
         }
+    }
+
+    /// The seconds on the screen run by this: whatever each answer says within the second it
+    /// leaves open, the moment they run to is the one it was.
+    #[test]
+    fn a_moment_the_page_counts_down_to_stays_where_it_is_while_the_clocks_do() {
+        let by_this_pc = |fast: i64| (NOON - KOREA_AHEAD) * 1000 + fast;
+        // Where in its second Nexon's clock stood at each answer, the furthest apart first.
+        let moments = [0, 999, 999, 999, 0, 0, 0, 500, 999, 0, 250, 750, 999, 999, 1, 1, 1, 998];
+        for fast in [0, 300, -400, 900, 1_000, -1_000, 1_300, 1_600, 120_000, -3_600_000] {
+            let mut clock = Clock::default();
+            assert_eq!(clock.on_this_pc(NOON), by_this_pc(0));
+            let mut told = Vec::new();
+            for into in moments {
+                answer(&mut clock, fast, into);
+                told.push(clock.on_this_pc(NOON));
+            }
+            let off = told[0] - by_this_pc(fast);
+            assert!(off.abs() <= 1_500, "{fast}: {off}");
+            // It moves once at the most: from this PC's own clock to Nexon's.
+            told.dedup();
+            assert!(told.len() <= 2, "{fast}: {told:?}");
+            let off = told[told.len() - 1] - by_this_pc(fast);
+            assert!(off.abs() <= 1_500, "{fast}: {off}");
+        }
+        // This PC's clock is set right while the app is open: the moment follows, as soon as
+        // most of the last answers were given to the new one.
+        let mut clock = Clock::default();
+        for into in [100, 300, 500, 700, 900] {
+            answer(&mut clock, 120_000, into);
+        }
+        assert!((clock.on_this_pc(NOON) - by_this_pc(120_000)).abs() <= 500);
+        for into in [100, 500, 900] {
+            answer(&mut clock, 0, into);
+        }
+        assert!((clock.on_this_pc(NOON) - by_this_pc(0)).abs() <= 500);
     }
 
     #[test]

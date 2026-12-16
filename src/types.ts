@@ -51,6 +51,11 @@ export type Lamp = {
   /** When the maintenance underway is planned to end, as a clock shows it; `null` once that time has passed. */
   until: string | null;
   /**
+   * The moment `until` names, in milliseconds since 1970 by the clock of this PC, however far that
+   * one is off Nexon's: what the page counts down to. `null` when `until` is.
+   */
+  ends: number | null;
+  /**
    * When the next maintenance that is announced is planned to begin, written as `until` is:
    * the time alone on the day itself, with the date before it on another day. `null` while one
    * is underway, and while none is announced.

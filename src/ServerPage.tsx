@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { ButtonKind, LastPatch, Row, ServerId, Settings, SiteView } from "./types";
 import Icon from "./Icon";
 import * as patcher from "./patcher";
@@ -13,6 +14,9 @@ const SHOWN_SPEED = 0.05 * (1 << 20);
 const duration = (seconds: number) =>
   seconds >= 55 ? `약 ${Math.max(1, Math.round(seconds / 60))}분` : `약 ${Math.max(10, Math.ceil(seconds / 10) * 10)}초`;
 const two = (part: number) => String(part).padStart(2, "0");
+/** A time still to go that is known to the second, as a clock that counts down shows it: `02:13:05`. */
+const countdown = (seconds: number) =>
+  [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map(two).join(":");
 /** A moment as its date and time of day, the date as Nexon's board writes one: `2026.11.26 20:08`. */
 const stamp = (at: number) => {
   const on = new Date(at);
@@ -106,6 +110,7 @@ export default function ServerPage({ site, v, settings, copied, failureCopied, i
                 )}
               </p>
             )}
+            {lamp && lamp.ends !== null && <Until ends={lamp.ends} />}
           </>
         )}
 
@@ -220,6 +225,39 @@ export default function ServerPage({ site, v, settings, copied, failureCopied, i
         <MainButton site={site} />
       </footer>
     </>
+  );
+}
+
+/**
+ * How long it is until `ends`, the announced end of the maintenance underway. The seconds turn when
+ * that moment's do, not when the page happened to be drawn. Once it has come, nought stays until the
+ * backend says what the maintenance does: it looks at the same moment once a second.
+ */
+function Until({ ends }: { ends: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    let timer = 0;
+    const turn = () => {
+      clearTimeout(timer);
+      const at = Date.now();
+      setNow(at);
+      // To the next whole second before the end, or after it, and a little past that.
+      const rest = (((ends - at) % 1000) + 1000) % 1000;
+      timer = window.setTimeout(turn, rest + 5);
+    };
+    turn();
+    // The clocks of a window that is put away are slowed. Looked at again, it is right at once.
+    document.addEventListener("visibilitychange", turn);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", turn);
+    };
+  }, [ends]);
+  return (
+    <p className="until" role="timer">
+      점검 종료까지
+      <b>{countdown(Math.max(0, Math.ceil((ends - now) / 1000)))}</b>
+    </p>
   );
 }
 

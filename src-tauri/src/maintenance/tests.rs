@@ -198,11 +198,17 @@ fn listed() -> Vec<notice::Planned> {
 /// What the live game's site knows by a reading: it is always in season, and Nexon's
 /// service lists it.
 fn live(reading: &notice::Reading, now: notice::Minutes) -> Told {
-    Told::at(reading, &[], &[], now, true, true)
+    Told::at(reading, &[], &[], now, &Clock::default(), true, true)
 }
 
 fn open() -> Lamp {
-    Lamp { open: true, extended: false, until: None, starts: None, notice: false, season: true }
+    Lamp { open: true, extended: false, until: None, ends: None, starts: None, notice: false, season: true }
+}
+
+/// A moment as the page counts down to it on a PC whose clock is right: in milliseconds since
+/// 1970, where Korean time is nine hours ahead.
+fn counted_to(at: notice::Minutes) -> Option<i64> {
+    Some((at - 9 * 60) * 60_000)
 }
 
 /// The app's home is asked anew whether this version may still patch as a maintenance
@@ -264,10 +270,55 @@ fn a_maintenance_that_was_listed_closes_the_game_at_its_minute_without_asking_ag
     }
     let reading = watch.read(&listed, &[], at(4, 0));
     assert!(reading.soon);
-    let until = Some("10:00".to_owned());
-    let closed = Lamp { open: false, extended: false, until, starts: None, notice: true, season: true };
+    let (until, ends) = (Some("10:00".to_owned()), counted_to(at(10, 0)));
+    let closed = Lamp { open: false, extended: false, until, ends, starts: None, notice: true, season: true };
     let told = Told { lamp: Some(closed), open: Some(false), underway: Some(true), notice: None };
     assert_eq!(live(&reading, at(4, 0)), told);
+}
+
+/// The page counts down to the end the lamp names. It does so by this PC's clock, and is told
+/// when that clock will show the end: on one that is two minutes fast, two minutes later than
+/// on one that is right.
+#[test]
+fn the_page_is_told_the_moment_the_planned_end_comes_by_this_pcs_clock() {
+    let ends = |planned: &[notice::Planned], now, clock: &Clock| {
+        let reading = notice::Watch::default().read(planned, &[], now);
+        let lamp = Told::at(&reading, planned, &[], now, clock, true, true).lamp.expect("the live game's lamp");
+        // There is a moment to count down to exactly where a time is shown.
+        assert_eq!(lamp.ends.is_some(), lamp.until.is_some());
+        lamp.ends
+    };
+    let right = Clock::default();
+    // Nothing is counted down to before it begins, and to its end from its first minute on.
+    assert_eq!(ends(&listed(), at(3, 59), &right), None);
+    assert_eq!(ends(&listed(), at(4, 0), &right), counted_to(at(10, 0)));
+    assert_eq!(ends(&listed(), at(9, 59), &right), counted_to(at(10, 0)));
+    assert_eq!(ends(&listed(), at(10, 0), &right), None);
+    // Extended: to the new end.
+    let longer = vec![notice::Planned { ends: at(12, 0), ..listed()[0].clone() }];
+    assert_eq!(ends(&longer, at(9, 59), &right), counted_to(at(12, 0)));
+
+    // The clock of this PC is two minutes off, as two of Nexon's answers have shown.
+    for fast in [120_000_i64, -120_000] {
+        let mut clock = Clock::default();
+        for _ in 0..2 {
+            let stated = at(9, 0) * 60;
+            let sent = stated * 1000 + 480 + fast;
+            clock.learn(sent, sent + 40, stated);
+        }
+        assert_eq!(ends(&listed(), at(9, 1), &clock), counted_to(at(10, 0)).map(|right| right + fast));
+    }
+}
+
+/// A maintenance that goes on past the end it was given has no moment to count down to: the
+/// board has not said that it is over, and nothing says when it will be.
+#[test]
+fn a_maintenance_that_is_overdue_is_not_counted_down() {
+    let (planned, board) = (the_patch(), the_board(PATCH_NOTICE));
+    let (before, after) = (on_the_day(9, 59), on_the_day(10, 0));
+    assert_eq!(told_live(&planned, &board, before).0.ends, counted_to(on_the_day(10, 0)));
+    let (overdue, _) = told_live(&planned, &board, after);
+    assert_eq!((overdue.open, overdue.until, overdue.ends), (false, None, None));
 }
 
 /// The service alone says nothing of a maintenance being over, so its hours are what
@@ -297,44 +348,57 @@ fn of_a_game_that_cannot_be_seen_into_only_what_closes_it_is_shown() {
     // Nothing is in the way as far as its board says. That is not the game being known to
     // be open: nothing is shown of it, and nothing is done on it.
     let reading = watch.read(&[], std::slice::from_ref(&check), now(15, 0));
-    let told = Told::at(&reading, &[], &[], now(15, 0), true, false);
+    let right = Clock::default();
+    let told = Told::at(&reading, &[], &[], now(15, 0), &right, true, false);
     assert_eq!(told, Told { lamp: None, open: None, underway: Some(false), notice: None });
 
     // A maintenance its board announces shows like any other.
     let reading = watch.read(&[], std::slice::from_ref(&check), now(15, 50));
-    let until = Some("16:10".to_owned());
-    let closed = Lamp { open: false, extended: false, until, starts: None, notice: true, season: true };
-    let told = Told::at(&reading, &[], &[], now(15, 50), true, false);
+    let (until, ends) = (Some("16:10".to_owned()), counted_to(now(16, 10)));
+    let closed = Lamp { open: false, extended: false, until, ends, starts: None, notice: true, season: true };
+    let told = Told::at(&reading, &[], &[], now(15, 50), &right, true, false);
     assert_eq!(told, Told { lamp: Some(closed), open: Some(false), underway: Some(true), notice: None });
 
     // Between two operating periods it is closed altogether: that is what shows, with no
     // time whatever else its board says, and it is no maintenance. Of one underway its
     // notice is offered all the same.
-    let off = Lamp { open: false, extended: false, until: None, starts: None, notice: false, season: false };
+    let off =
+        Lamp { open: false, extended: false, until: None, ends: None, starts: None, notice: false, season: false };
     let readings = [(watch.read(&[], &[check], now(15, 55)), true), (notice::Reading::default(), false)];
     for (reading, underway) in readings {
-        let told = Told::at(&reading, &[], &[], now(15, 55), false, false);
+        let told = Told::at(&reading, &[], &[], now(15, 55), &right, false, false);
         assert_eq!((told.lamp, told.open), (Some(Lamp { notice: underway, ..off.clone() }), Some(false)));
     }
-    assert_eq!(Told::at(&notice::Reading::default(), &[], &[], now(15, 55), false, false).underway, Some(false));
+    let nothing = Told::at(&notice::Reading::default(), &[], &[], now(15, 55), &right, false, false);
+    assert_eq!(nothing.underway, Some(false));
 }
 
 /// What the page is told of the lamp, by the names it draws it by.
 #[test]
 fn the_lamp_is_told_under_the_names_the_page_draws_it_by() {
-    let off = Lamp { open: false, extended: false, until: None, starts: None, notice: false, season: false };
+    let off = Lamp { open: false, season: false, ..open() };
     let told = serde_json::json!({
-        "open": false, "extended": false, "until": null, "starts": null, "notice": false, "season": false
+        "open": false, "extended": false, "until": null, "ends": null, "starts": null, "notice": false, "season": false
     });
     assert_eq!(serde_json::to_value(off).unwrap(), told);
     let told = serde_json::json!({
-        "open": true, "extended": false, "until": null, "starts": null, "notice": false, "season": true
+        "open": true, "extended": false, "until": null, "ends": null, "starts": null, "notice": false, "season": true
     });
     assert_eq!(serde_json::to_value(open()).unwrap(), told);
+    // One underway: when it ends as a clock shows it, and that moment as a figure. Ten in the
+    // morning of the day in Korea is one at night by the time the figure counts in.
+    let until = Some("10:00".to_owned());
+    let closed = Lamp { open: false, until, ends: counted_to(on_the_day(10, 0)), notice: true, ..open() };
+    let told = serde_json::json!({
+        "open": false, "extended": false, "until": "10:00", "ends": 1_795_654_800_000_i64, "starts": null,
+        "notice": true, "season": true
+    });
+    assert_eq!(serde_json::to_value(closed).unwrap(), told);
     // A maintenance announced for later: when it begins, and its notice.
     let announced = Lamp { starts: Some("2026.11.28 04:00".to_owned()), notice: true, ..open() };
     let told = serde_json::json!({
-        "open": true, "extended": false, "until": null, "starts": "2026.11.28 04:00", "notice": true, "season": true
+        "open": true, "extended": false, "until": null, "ends": null, "starts": "2026.11.28 04:00",
+        "notice": true, "season": true
     });
     assert_eq!(serde_json::to_value(announced).unwrap(), told);
 }
@@ -370,7 +434,7 @@ const PATCH_NOTICE: &str = "11/26(목) ver1.2.422 클라이언트 패치(4:00~10
 /// the lamp shows, and the notice on the board it opens.
 fn told_live(planned: &[notice::Planned], notices: &[notice::Notice], now: notice::Minutes) -> (Lamp, Option<u32>) {
     let reading = notice::Watch::default().read(planned, notices, now);
-    let told = Told::at(&reading, planned, notices, now, true, true);
+    let told = Told::at(&reading, planned, notices, now, &Clock::default(), true, true);
     (told.lamp.expect("the live game's lamp"), told.notice)
 }
 
@@ -388,13 +452,17 @@ fn a_maintenance_that_is_announced_shows_when_it_begins_and_offers_its_notice() 
     assert_eq!(told_live(&planned, &board, on_the_day(-4, 0)), (announced("2026.11.26 04:00"), Some(150_510)));
     assert_eq!(told_live(&planned, &board, on_the_day(3, 50)), (announced("04:00"), Some(150_510)));
     // Underway: when it ends, and still its notice.
-    let closed = |extended, until: &str| Lamp {
-        open: false,
-        extended,
-        until: Some(until.to_owned()),
-        starts: None,
-        notice: true,
-        season: true,
+    let closed = |extended, until: &str| {
+        let (hour, minute) = until.split_once(':').expect("a time of day");
+        Lamp {
+            open: false,
+            extended,
+            until: Some(until.to_owned()),
+            ends: counted_to(on_the_day(hour.parse().unwrap(), minute.parse().unwrap())),
+            starts: None,
+            notice: true,
+            season: true,
+        }
     };
     assert_eq!(told_live(&planned, &board, on_the_day(4, 0)), (closed(false, "10:00"), Some(150_510)));
     // Extended, as the board writes it into the notice's title: the same notice.
@@ -402,7 +470,7 @@ fn a_maintenance_that_is_announced_shows_when_it_begins_and_offers_its_notice() 
     assert_eq!(told_live(&planned, &longer, on_the_day(9, 40)), (closed(true, "12:00"), Some(150_510)));
     // Going on past that time with no new end: no time is shown, and the notice is offered
     // all the same.
-    let overdue = Lamp { until: None, ..closed(true, "12:00") };
+    let overdue = Lamp { until: None, ends: None, ..closed(true, "12:00") };
     assert_eq!(told_live(&planned, &longer, on_the_day(12, 10)), (overdue, Some(150_510)));
     // A notice of its own for the extension, newer and so above the first one: the lamp
     // opens that one, while announced and underway alike.
@@ -438,7 +506,7 @@ fn the_test_world_offers_the_notice_of_a_maintenance_underway_in_season_or_not()
     let board = [on_board(195, "11/26(목) 전체 테스트월드 채널 점검 (15:50~16:10)")];
     let told = |now, in_season| {
         let reading = notice::Watch::default().read(&[], &board, now);
-        Told::at(&reading, &[], &board, now, in_season, false)
+        Told::at(&reading, &[], &board, now, &Clock::default(), in_season, false)
     };
     assert_eq!(told(on_the_day(15, 0), true), Told { lamp: None, open: None, underway: Some(false), notice: None });
     let underway = told(on_the_day(15, 50), true);
