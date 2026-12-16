@@ -251,7 +251,7 @@ h1 {
 .ver .at {
   margin-left: 14px;
   font-size: 14px;
-  color: var(--dim);
+  color: var(--ink);
 }
 /* The notice of a maintenance, at the end of the line that says it: a small button of the
    rows' kind, low enough that the line keeps its height and the nine lines of the ready
