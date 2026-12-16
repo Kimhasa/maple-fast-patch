@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use super::*;
 use crate::harness::StandIns;
-use crate::made::Registered;
+use crate::made::{Registered, program_carrying};
 use crate::records::{choose_dir, patch_at, patched_before, record_run_target, record_version};
 use crate::scratch::Scratch;
 
@@ -205,6 +205,100 @@ fn nothing_is_offered_for_a_folder_whose_version_nothing_proves() {
     made.main_patch(1206, 1208, &[(r"Data\Gone.wz".to_owned(), 7)]);
     assert_eq!(made.check(), unproven("Ver 1.2.208"));
     assert_eq!(installed_version(made.site(), &made.install), None);
+}
+
+/// What the server has for a client at 1.2.421 as of the day 1.2.422 came out: its four
+/// minors, and the main patch from the last of them.
+fn on_the_day_of_422(made: &mut Made) {
+    let base = made.holds("Base.wz", b"base of 1.2.421");
+    let last = made.holds("Canvas.wz", b"what minor 4 wrote");
+    let before = (last.0.clone(), last.1 ^ 1);
+    for to in 2..=4 {
+        let writes = if to == 4 { &last } else { &before };
+        made.minor_patch(421, (to - 1, to), &[], std::slice::from_ref(writes));
+    }
+    made.main_patch(420, 421, &[(base.0.clone(), base.1 ^ 1)]);
+    made.main_patch(421, 422, &[base, last]);
+}
+
+/// A seat of a PC room: the game's folder is there and is as it should be, the registry says
+/// nothing of a version, and the app has never been on this PC. The game's own program says
+/// which version it is.
+#[test]
+fn a_seat_nothing_else_speaks_for_goes_by_the_version_the_games_program_carries() {
+    let mut made = Made::of(&mfp_kms::LIVE, "seat", StandIns::default());
+    on_the_day_of_422(&mut made);
+    std::fs::write(made.install.join("MapleStory.exe"), program_carrying([1, 421, 4, 0])).unwrap();
+    assert_eq!(installed_version(made.site(), &made.install), Some(421));
+
+    let answer = made.check();
+    let target = answer.target.expect("the patch to 1.2.422");
+    assert_eq!((target.label.as_str(), target.version, target.minor), ("Ver 1.2.422", 422, None));
+    assert_eq!(target.url, "https://maplestory.dn.nexoncdn.co.kr/Patch/00422/00421to00422.patch");
+    assert_eq!((answer.latest.as_deref(), answer.error), (Some("Ver 1.2.422"), None));
+    // The folder is at minor 4 by its files, and not one of the gigabytes of the main patch's
+    // files was read to find that out: over the network of a PC room that takes minutes.
+    assert_eq!(known_minor(made.site(), &made.install, 421), Some(4));
+    assert_eq!(made.asked("originals"), 0);
+}
+
+/// The PC room has brought its folder up to date by itself: there is nothing to apply, and the
+/// app says so, with nothing but the game's program to go by.
+#[test]
+fn a_seat_the_pc_room_has_updated_is_up_to_date() {
+    let mut made = Made::of(&mfp_kms::LIVE, "seat-updated", StandIns::default());
+    on_the_day_of_422(&mut made);
+    made.holds("Base.wz", b"base of 1.2.422");
+    std::fs::write(made.install.join("MapleStory.exe"), program_carrying([1, 422, 1, 0])).unwrap();
+    let answer = made.check();
+    assert_eq!((answer.target, answer.latest.as_deref(), answer.error), (None, Some("Ver 1.2.422"), None));
+    assert_eq!(installed_version(made.site(), &made.install), Some(422));
+}
+
+/// The registry of a seat is as old as the image it starts from. The folder the registry
+/// names is at what its own program says, where that is newer.
+#[test]
+fn a_seat_whose_registry_is_behind_goes_by_the_games_program() {
+    let mut made = Made::registered("seat-old-registry", 415);
+    on_the_day_of_422(&mut made);
+    for from in 415..420 {
+        made.main_patch(from, from + 1, &[(r"Data\Base.wz".to_owned(), from)]);
+    }
+    std::fs::write(made.install.join("MapleStory.exe"), program_carrying([1, 421, 4, 0])).unwrap();
+    let answer = made.check();
+    assert_eq!(answer.target.map(|target| target.label).as_deref(), Some("Ver 1.2.422"));
+    assert_eq!((answer.latest.as_deref(), answer.error), (Some("Ver 1.2.422"), None));
+    // A registry that is ahead of the program still counts: the newer of the two.
+    let ahead = Made::registered("registry-ahead", 422);
+    std::fs::write(ahead.install.join("MapleStory.exe"), program_carrying([1, 421, 4, 0])).unwrap();
+    assert_eq!(installed_version(ahead.site(), &ahead.install), Some(422));
+}
+
+/// Nothing says a version, the game's program included: the server is asked all the same,
+/// and the folder's files are held against what it has.
+#[test]
+fn a_live_folder_nothing_speaks_for_is_proven_by_its_files() {
+    let mut made = Made::of(&mfp_kms::LIVE, "seat-mute", StandIns::default());
+    on_the_day_of_422(&mut made);
+    let answer = made.check();
+    assert_eq!(answer.target.map(|target| target.label).as_deref(), Some("Ver 1.2.422"));
+    assert_eq!((answer.latest.as_deref(), answer.error), (Some("Ver 1.2.422"), None));
+    // Other files than those prove nothing, and the newest version is named nevertheless.
+    made.holds("Base.wz", b"something else");
+    made.site().forget_found();
+    std::fs::write(made.install.join("MapleStory.exe"), b"another program").unwrap();
+    assert_eq!(made.check(), unproven("Ver 1.2.422"));
+}
+
+/// What the program carries is a guess like the registry's: a patch that names nothing it
+/// starts from is not offered on it.
+#[test]
+fn a_patch_that_names_nothing_is_not_offered_on_the_programs_word() {
+    let mut made = Made::of(&mfp_kms::LIVE, "seat-guess", StandIns::default());
+    let other = made.holds("Canvas.wz", b"not what the minor wrote");
+    made.minor_patch(422, (1, 2), &[], &[(other.0, other.1 ^ 1)]);
+    std::fs::write(made.install.join("MapleStory.exe"), program_carrying([1, 422, 1, 0])).unwrap();
+    assert_eq!(made.check(), unproven("Ver 1.2.422 마이너버전(2)"));
 }
 
 /// The first proof: the folder holds every file the main patch to the newest version

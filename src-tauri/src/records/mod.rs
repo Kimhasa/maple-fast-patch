@@ -128,15 +128,16 @@ pub(crate) fn is_registered_install(site: &Site, install: &Path) -> bool {
 /// What [a check](crate::offer::availability) has proven from the folder's own files goes
 /// before anything the registry says, for as long as those files stay as they were.
 ///
-/// Without such a proof, the registered install goes by the registry's value, or by the
-/// version this app last patched to when that is newer (the registry value only catches up
-/// once the game has been started). The registry says nothing about any other folder, so a
-/// copy goes by what this app has recorded for it, and only falls back to the registry
-/// until a check has worked its version out.
+/// Without such a proof, the registered install goes by the newest of three: the registry's
+/// value, which only catches up once the game has been started and on a seat of a PC room is
+/// as old as the seat's image; the version the game's own program carries; and the version
+/// this app last patched to. The registry says nothing about any other folder, so a copy goes
+/// by what this app has recorded for it, then by its own program, and only falls back to the
+/// registry until a check has worked its version out.
 ///
-/// What the registry says is where the look for a folder's patches starts, and no more: it
-/// is a guess. What may be offered on a guess alone is decided where a patch is offered;
-/// see [`version_proven`].
+/// What the registry and the program say is where the look for a folder's patches starts,
+/// and no more: it is a guess. What may be offered on a guess alone is decided where a patch
+/// is offered; see [`version_proven`].
 ///
 /// Where nothing says anything, as for every test client that this app has not patched yet,
 /// the version is not known until a check has proven it.
@@ -145,10 +146,11 @@ pub(crate) fn installed_version(site: &Site, install: &Path) -> Option<u32> {
     if let Some(proven) = proven_version(site, install) {
         return Some(proven).max(recorded);
     }
+    let carried = site.carried_version(install);
     if is_registered_install(site, install) {
-        site.registry_version().max(recorded)
+        site.registry_version().max(carried).max(recorded)
     } else {
-        recorded.or_else(|| site.version_guess())
+        recorded.or(carried).or_else(|| site.version_guess())
     }
 }
 

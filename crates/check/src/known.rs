@@ -69,6 +69,17 @@ impl State {
         Some(State { version: version.parse().ok()?, minor: minor.parse().ok()? })
     }
 
+    /// The state the game's program of `client` carries as its file version: the live game's
+    /// program carries `1.421.4.0` at minor 4 of 1.2.421.
+    ///
+    /// What the test world's program carries has not been seen, and its patch files count the
+    /// versions a thousand ahead of what Nexon writes, so nothing is read from it.
+    pub fn carried(client: Server, file_version: [u16; 4]) -> Option<State> {
+        let [1, version, minor, _] = file_version else { return None };
+        let known_form = client == Server::Live && version >= 1 && minor >= 1;
+        known_form.then_some(State { version: u32::from(version), minor: u32::from(minor) })
+    }
+
     /// Where the state stands in time among the states of one client. The last minor of a
     /// version comes after every minor that has a number.
     pub fn order(&self) -> (u32, u32) {

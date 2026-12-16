@@ -41,6 +41,58 @@ impl Registry for Registered {
     }
 }
 
+/// A program file that carries `version` as its file version, as the game's own program
+/// does, and is nothing else: the headers of a Windows program, and a section with the one
+/// resource that says the version. Windows reads the version from it like from any other.
+pub(crate) fn program_carrying(version: [u16; 4]) -> Vec<u8> {
+    const SECTION_AT: u32 = 0x200;
+    const LOADED_AT: u32 = 0x1000;
+    // The resource: its own name, and the fixed part with the version, twice: of the file
+    // and of the product.
+    let [a, b, c, d] = version.map(u32::from);
+    let mut said: Vec<u8> = [92u16, 52, 0].iter().flat_map(|half| half.to_le_bytes()).collect();
+    said.extend("VS_VERSION_INFO\0".encode_utf16().flat_map(u16::to_le_bytes));
+    said.resize(40, 0);
+    let halves = [a << 16 | b, c << 16 | d];
+    let fixed = [0xFEEF_04BD, 0x1_0000, halves[0], halves[1], halves[0], halves[1], 0x3F, 0, 0x4_0004, 1, 0, 0, 0];
+    said.extend(fixed.iter().flat_map(|word| word.to_le_bytes()));
+    // Three folders, one in the other (the kind of the resource, its number, its language),
+    // and the place of the resource.
+    let mut section: Vec<u8> = Vec::new();
+    for (id, next) in [(16u32, 0x8000_0018u32), (1, 0x8000_0030), (0x409, 0x48)] {
+        section.extend([0u32, 0, 0, 1 << 16, id, next].iter().flat_map(|word| word.to_le_bytes()));
+    }
+    section.extend([LOADED_AT + 88, said.len() as u32, 0, 0].iter().flat_map(|word| word.to_le_bytes()));
+    section.extend(&said);
+
+    let mut file = vec![0u8; SECTION_AT as usize + 0x200];
+    let mut put = |at: usize, bytes: &[u8]| file[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, b"MZ");
+    put(0x3C, &0x40u32.to_le_bytes());
+    put(0x40, b"PE\0\0");
+    // A program for 64-bit Windows with one section, and 240 bytes of header after this one.
+    for (at, half) in
+        [(0x44, 0x8664u16), (0x46, 1), (0x54, 240), (0x56, 0x22), (0x58, 0x20B), (0x80, 6), (0x88, 6), (0x9C, 3)]
+    {
+        put(at, &half.to_le_bytes());
+    }
+    let sizes =
+        [(0x70, 0x4000_0000u32), (0x74, 1), (0x78, LOADED_AT), (0x7C, 0x200), (0x90, 0x2000), (0x94, SECTION_AT)];
+    for (at, word) in sizes {
+        put(at, &word.to_le_bytes());
+    }
+    put(0xC4, &16u32.to_le_bytes());
+    // The third of the sixteen tables is that of the resources.
+    put(0xD8, &LOADED_AT.to_le_bytes());
+    put(0xDC, &(section.len() as u32).to_le_bytes());
+    put(0x148, b".rsrc");
+    let place = [section.len() as u32, LOADED_AT, 0x200, SECTION_AT];
+    put(0x150, &place.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>());
+    put(0x16C, &0x4000_0040u32.to_le_bytes());
+    put(SECTION_AT as usize, &section);
+    file
+}
+
 /// The live game's site on a made-up PC whose game folder is in `scratch`, registered at
 /// 1.2.900, where a check has found the patch to 1.2.422 for the folder as it is, with a file
 /// 1000 bytes long. Hands back the site, the folder, that patch, and where a run keeps its

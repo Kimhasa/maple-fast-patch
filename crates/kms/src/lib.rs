@@ -91,7 +91,8 @@ pub static LIVE: Client = Client {
     usual_dir: r"C:\Nexon\Maple",
     install_key: Some(r"SOFTWARE\Wizet\Maple"),
     version_key: Some(r"SOFTWARE\Wizet\MapleStory"),
-    known_version: None,
+    // 1.2.422, on the patch server on 2026-12-17.
+    known_version: Some(422),
     maintenance: &notice::LIVE,
 };
 
@@ -301,7 +302,7 @@ mod tests {
         assert_eq!(TEST.launch_url(), "ngm://launch/ -mode:pluglaunch -game:589826 -locale:KR -publisher:NexonKorea");
         // The test world's version cannot be guessed from the registry; it has to be proven.
         assert_eq!(TEST.version_hint(), None);
-        assert_eq!((LIVE.known_version(), TEST.known_version()), (None, Some(1208)));
+        assert_eq!((LIVE.known_version(), TEST.known_version()), (Some(422), Some(1208)));
     }
 
     #[test]

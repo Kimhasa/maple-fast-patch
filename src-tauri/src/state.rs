@@ -4,8 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use mfp_check::known::State;
+use mfp_check::probe::game::file_version;
 use mfp_engine::Stage;
 use mfp_engine::detect::Checksums;
 use mfp_engine::plan::Plan;
@@ -213,6 +215,14 @@ impl Registry for Windows {
     }
 }
 
+/// The main version a program file of the game was read to carry, and the file as it was then.
+struct Carried {
+    program: PathBuf,
+    len: u64,
+    modified: SystemTime,
+    version: u32,
+}
+
 /// One client's side of the app: where its game is installed, what the app keeps about that
 /// install, and what it has found out about it since it was started.
 pub(crate) struct Site {
@@ -247,6 +257,8 @@ pub(crate) struct Site {
     pub(crate) read: Mutex<PatchRead>,
     /// Checksums of install files read so far, and the install folder they are of.
     pub(crate) checksums: Mutex<(PathBuf, Checksums)>,
+    /// The game's program whose version was last read; see [`Site::carried_version`].
+    carried: Mutex<Option<Carried>>,
     /// Last write test of the install folder and when it was made.
     write_test: Mutex<Option<(Instant, PathBuf, Vec<Problem>)>>,
     /// What is known of when the game is closed, as last read from what Nexon publishes.
@@ -298,6 +310,7 @@ impl Site {
             heal: Mutex::default(),
             read: Mutex::default(),
             checksums: Mutex::default(),
+            carried: Mutex::default(),
             write_test: Mutex::default(),
             told: Mutex::default(),
             unproven: Mutex::default(),
@@ -398,6 +411,30 @@ impl Site {
     /// one the registry names.
     pub(crate) fn version_guess(&self) -> Option<u32> {
         self.stand_ins.version().or_else(|| self.registry_version())
+    }
+
+    /// The main version the game's program in `install` carries as its file version; see
+    /// [`State::carried`].
+    ///
+    /// It goes with the folder, and is there where nothing else says a version: a PC room
+    /// hands its seats the folder of the game and, on many, no version in the registry, and a
+    /// seat that was started afresh has no record of this app either. Like what the registry
+    /// says, it is where the look for the folder's patches starts, and proves nothing.
+    ///
+    /// The folder is looked at every few seconds. Its program is only read again once it is
+    /// another file than the one the version was read from.
+    pub(crate) fn carried_version(&self, install: &Path) -> Option<u32> {
+        let program = install.join(self.client.game_program);
+        let meta = std::fs::metadata(&program).ok()?;
+        let (len, modified) = (meta.len(), meta.modified().ok()?);
+        let mut carried = self.carried.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let same = |last: &&Carried| (&last.program, last.len, last.modified) == (&program, len, modified);
+        if let Some(last) = carried.as_ref().filter(same) {
+            return Some(last.version);
+        }
+        let version = State::carried(self.client.server, file_version(&program).ok()?)?.version;
+        *carried = Some(Carried { program, len, modified, version });
+        Some(version)
     }
 
     /// The inspection service, if it lists this client's maintenance: the address it is
@@ -822,6 +859,36 @@ mod tests {
     /// Where a client's install is registered, and which version the registry gives for
     /// it, is what the site's registry says: Windows' own in the app, and a made-up one
     /// here, so that neither case hangs on what is installed on the PC the tests run on.
+    /// The version is read from the game's own program, again once that is another file, and
+    /// from nothing but a program that says a version in the form the live game's does.
+    #[test]
+    fn a_site_reads_the_version_its_games_program_carries() {
+        use crate::made::program_carrying;
+        let scratch = crate::scratch::Scratch::new("carried");
+        let site = |client| Site::of(client, scratch.0.join("data"), StandIns::default(), Registered::nowhere());
+        let (live, test) = (site(&mfp_kms::LIVE), site(&mfp_kms::TEST));
+        assert_eq!(live.carried_version(&scratch.0), None);
+        let program = scratch.0.join("MapleStory.exe");
+        for (version, read) in [
+            ([1, 421, 4, 0], Some(421)),
+            ([1, 422, 1, 0], Some(422)),
+            ([1, 422, 0, 0], None),
+            ([1, 0, 1, 0], None),
+            ([2, 422, 1, 0], None),
+        ] {
+            // Another length as well: two files written in the same moment are two files.
+            let mut bytes = program_carrying(version);
+            bytes.resize(bytes.len() + usize::from(version[1] + version[2]), 0);
+            std::fs::write(&program, bytes).unwrap();
+            assert_eq!(live.carried_version(&scratch.0), read, "{version:?}");
+            assert_eq!(live.carried_version(&scratch.0), read, "{version:?}, asked again");
+        }
+        std::fs::write(&program, b"no program").unwrap();
+        assert_eq!(live.carried_version(&scratch.0), None);
+        std::fs::write(scratch.0.join("MapleStoryT.exe"), program_carrying([1, 208, 1, 0])).unwrap();
+        assert_eq!(test.carried_version(&scratch.0), None);
+    }
+
     #[test]
     fn a_site_goes_by_what_its_registry_says_of_the_install() {
         let install = Path::new("games").join("Maple");

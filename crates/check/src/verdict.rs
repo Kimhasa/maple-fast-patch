@@ -516,15 +516,9 @@ fn logged(facts: &Facts) -> Option<State> {
     State::logged(log).filter(|logged| logged.minor >= 1)
 }
 
-/// The state the game's program carries as its file version: the live game's program
-/// carries `1.421.4.0` at minor 4 of 1.2.421.
-///
-/// What the test world's program carries has not been seen, and its patch files count the
-/// versions a thousand ahead of what Nexon writes, so nothing is read from it.
+/// The state the game's program carries as its file version; see [`State::carried`].
 fn carried(facts: &Facts) -> Option<State> {
-    let [1, version, minor, _] = facts.game.as_ref()?.file_version.ok()? else { return None };
-    let known_form = facts.client == Server::Live && minor >= 1;
-    known_form.then_some(State { version: u32::from(version), minor: u32::from(minor) })
+    State::carried(facts.client, facts.game.as_ref()?.file_version.ok()?)
 }
 
 /// The main version the registry gives, where the folder is the one the registry names:
