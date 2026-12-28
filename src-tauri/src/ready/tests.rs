@@ -734,3 +734,44 @@ fn what_a_run_left_goes_as_it_is_only_from_a_folder_whose_record_cannot_be_read_
     assert_eq!(way((true, true), false), None);
     assert_eq!(way((true, true), true), Some(Discard::AsItIs));
 }
+
+/// The folder in use decides whether the launcher starts the game by itself, which is what the
+/// user is asked about administrator rights for. A copy is the launcher's. The install Nexon's
+/// software starts is Nexon Plug's, and nothing is started from a folder that is no game folder.
+/// The test world is started by its user alone, whatever its folder.
+#[test]
+fn only_a_game_folder_the_launcher_starts_by_itself_calls_for_the_rights() {
+    use crate::settings::StartWay;
+    let scratch = Scratch::new("folder-rights");
+    let game = |name: &str, program: &str| {
+        let dir = scratch.0.join(name);
+        std::fs::create_dir_all(dir.join("Data")).unwrap();
+        std::fs::write(dir.join(program), b"the game").unwrap();
+        dir
+    };
+    let (install, copy) = (game("game", "MapleStory.exe"), game("copy", "MapleStory.exe"));
+    let test_game = game("test-game", "MapleStoryT.exe");
+    let mistaken = scratch.0.join("mistaken");
+    std::fs::create_dir_all(&mistaken).unwrap();
+    let registry = Registered::at(&install, 422).with_nexon_plug();
+    let live = Site::of(&mfp_kms::LIVE, scratch.0.join("data"), StandIns::default(), registry);
+    let test = Site::of(&mfp_kms::TEST, scratch.0.join("test"), StandIns::default(), Registered::nowhere());
+    let patcher = Patcher::of(scratch.0.join("app"), vec![live, test]);
+    let (live, test) = (&patcher.sites[0], &patcher.sites[1]);
+    let set = Settings { auto_start: true, ..Settings::default() };
+    let starts = |site: &Site, settings: &Settings| launcher_starts_from(&patcher, site, settings);
+
+    assert!(!starts(live, &set));
+    assert!(starts(live, &Settings { start_way: StartWay::Launcher, ..set }));
+    // Picked by mistake: the question waits for a folder the game can be started from.
+    choose_dir(live, mistaken.to_str()).unwrap();
+    assert!(!starts(live, &set));
+    choose_dir(live, copy.to_str()).unwrap();
+    assert!(starts(live, &set));
+    assert!(!starts(live, &Settings { auto_start: false, ..set }));
+    choose_dir(test, test_game.to_str()).unwrap();
+    assert!(!starts(test, &set) && starts(live, &set));
+    // Back at the install Nexon's software starts.
+    choose_dir(live, None).unwrap();
+    assert!(!starts(live, &set));
+}

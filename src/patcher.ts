@@ -511,10 +511,22 @@ export function pause(server: ServerId) {
   stopPatch(server);
 }
 
+/**
+ * Has the page ask what the backend wants asked, where it wants anything asked: whether the
+ * app is to start again with administrator rights, which starting the game by itself with
+ * its launcher takes. A no leaves everything as it is.
+ */
+function asksAboutRights(question: string | null) {
+  if (question) set({ question: { message: question, yes: () => void restartWithRights() }, dialog: "ask" });
+}
+
 /** Waits for a change of the install folder that was asked of the backend, and says so when it could not be made. */
-async function folderChanged(asked: Promise<void>) {
+async function folderChanged(asked: Promise<string | null>) {
   try {
-    await asked;
+    const question = await asked;
+    // The folder was picked in a dialog that may have stayed open for long. What the page
+    // came to say meanwhile stays on the screen: the app then asks as it next starts.
+    if (state.dialog === "none") asksAboutRights(question);
   } catch (reason) {
     report("설치 경로를 변경할 수 없습니다.", reason);
   }
@@ -671,11 +683,8 @@ export async function setSetting<Name extends keyof Settings>(name: Name, value:
   const wanted = { ...state.app.settings, [name]: value };
   set({ app: { ...state.app, settings: wanted } });
   try {
-    // What was set is kept. Where it calls for a question, the backend has the page ask
-    // it: whether the app is to start again with administrator rights, which starting the
-    // game by itself takes. A no leaves everything as it was set.
-    const question = await setSettings(wanted);
-    if (question) set({ question: { message: question, yes: () => void restartWithRights() }, dialog: "ask" });
+    // What was set is kept, whatever is answered where it calls for a question.
+    asksAboutRights(await setSettings(wanted));
   } catch (reason) {
     // Only this one goes back: another may have been set meanwhile, and stays as it is.
     set({ app: { ...state.app, settings: { ...state.app.settings, [name]: before } } });

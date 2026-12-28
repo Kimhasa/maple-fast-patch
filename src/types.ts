@@ -12,6 +12,9 @@ type Step = "download" | "verifyPatch" | "verifyInstall" | "trial" | "rebuild" |
  */
 export type PatchAlert = "all" | "failures" | "off";
 
+/** What the game is started with: Nexon Plug, by Nexon's own address, or the game's launcher. */
+export type StartWay = "nexonPlug" | "launcher";
+
 export type Settings = {
   /** Apply a patch as soon as one is found, without waiting for the button. */
   autoPatch: boolean;
@@ -19,6 +22,8 @@ export type Settings = {
   maintenanceAlert: boolean;
   /** Which notifications about patches are shown. */
   patchAlert: PatchAlert;
+  /** What the game is started with. */
+  startWay: StartWay;
   /** Start the game by itself once a patch is done and the game can be played. */
   autoStart: boolean;
   /** Close this app when it has started the game. */
@@ -270,6 +275,8 @@ export const defaultSettings: Settings = {
   autoPatch: false,
   maintenanceAlert: true,
   patchAlert: "all",
+  // The same default is `StartWay::DEFAULT` in src-tauri/src/settings.rs: the two change together.
+  startWay: "nexonPlug",
   autoStart: false,
   exitAfterStart: false,
   background: false,

@@ -8,36 +8,72 @@ use mfp_engine::stage;
 use crate::flow::Run;
 use crate::harness::StandIns;
 use crate::scratch::Scratch;
+use crate::shell::NexonSoftware;
 use crate::state::{Availability, Check, CheckKind, Found, Registry, Site, Status, Target};
 
 /// What the registry of a made-up PC says of a client's install. A test hands it to the
 /// site it makes (see [`Site::of`](crate::state::Site::of)), which then asks it in Windows'
 /// place: no test looks at the registry of the PC it runs on, or at the folder a real game
 /// is in, and none comes out another way for what is installed there.
-pub(crate) struct Registered(Option<(PathBuf, u32)>);
+pub(crate) struct Registered {
+    /// Where the install is registered, and at which version.
+    install: Option<(PathBuf, u32)>,
+    /// The registry itself names that folder.
+    recorded: bool,
+    /// What of Nexon's software that starts a game by its address is on the PC.
+    nexon: NexonSoftware,
+}
 
 impl Registered {
     /// No install of the client is registered, and the registry gives no version: a PC
     /// the game was never installed on, or one whose game is a copy the registry knows
-    /// nothing of.
+    /// nothing of. Nor is any of Nexon's software that starts a game by its address there.
     pub(crate) fn nowhere() -> Box<Registered> {
-        Box::new(Registered(None))
+        Box::new(Registered { install: None, recorded: false, nexon: NexonSoftware::NoManager })
     }
 
     /// The client's install is registered at `dir`, with `version` as what the registry
-    /// gives for it: the install nobody had to pick.
+    /// gives for it: the install nobody had to pick. Neither Nexon Game Manager nor Nexon Plug
+    /// is there.
     pub(crate) fn at(dir: &Path, version: u32) -> Box<Registered> {
-        Box::new(Registered(Some((dir.to_path_buf(), version))))
+        let install = Some((dir.to_path_buf(), version));
+        Box::new(Registered { install, recorded: true, nexon: NexonSoftware::NoManager })
+    }
+
+    /// The same PC with Nexon Game Manager and Nexon Plug on it.
+    pub(crate) fn with_nexon_plug(self: Box<Self>) -> Box<Self> {
+        self.with_nexon_software(NexonSoftware::Plug)
+    }
+
+    /// The same PC with `nexon` of Nexon's software on it.
+    pub(crate) fn with_nexon_software(mut self: Box<Self>, nexon: NexonSoftware) -> Box<Self> {
+        self.nexon = nexon;
+        self
+    }
+
+    /// The same PC with nothing in the registry about the install: it was only found in the
+    /// folder the installer uses by default.
+    pub(crate) fn unrecorded(mut self: Box<Self>) -> Box<Self> {
+        self.recorded = false;
+        self
     }
 }
 
 impl Registry for Registered {
     fn install_dir(&self) -> Option<PathBuf> {
-        self.0.as_ref().map(|(dir, _)| dir.clone())
+        self.install.as_ref().map(|(dir, _)| dir.clone())
     }
 
     fn version(&self) -> Option<u32> {
-        self.0.as_ref().map(|(_, version)| *version)
+        self.install.as_ref().map(|(_, version)| *version)
+    }
+
+    fn recorded(&self) -> bool {
+        self.recorded
+    }
+
+    fn nexon_software(&self) -> NexonSoftware {
+        self.nexon
     }
 }
 

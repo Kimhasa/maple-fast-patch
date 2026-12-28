@@ -15,6 +15,7 @@ import {
   type Run,
   type ServerId,
   type SiteView,
+  type StartWay,
 } from "./types";
 
 /** False when the page is opened in a plain browser (`yarn dev`) instead of the app. */
@@ -919,6 +920,11 @@ const atWork = (site: SiteView) => site.phase === "starting" || site.phase === "
  * settings: `#alertfailures@settings`, `#alertoff@settings`.
  */
 const patchAlerts: Record<string, PatchAlert> = { alertfailures: "failures", alertoff: "off" };
+/**
+ * The screen on which the game is started with its launcher. Its clients' pages are those of
+ * `#patch`, and the choice is seen in the settings: `#startlauncher@settings`.
+ */
+const startWays: Record<string, StartWay> = { startlauncher: "launcher" };
 export const browserView: AppView = {
   sites: browserSites,
   settings: {
@@ -927,6 +933,7 @@ export const browserView: AppView = {
     // that failed that way, that way is chosen.
     immediate: asked === "notntfs" || asked === "testfailed",
     patchAlert: patchAlerts[asked] ?? defaultSettings.patchAlert,
+    startWay: startWays[asked] ?? defaultSettings.startWay,
   },
   update: asked === "outdated" ? { latest: "0.2.0", required: true, message: null } : null,
   running: browserSites.find(atWork)?.server ?? null,
@@ -1012,17 +1019,19 @@ export const browserChecking: Checking | null =
   asked === "filecheck" ? { server: "live", done: 2_254_857_830, total: 6_227_702_579 } : null;
 /** What the page is to ask before the game's files are checked, as the backend has it ask. */
 export const browserAsksToCheck = "게임 파일을 검사하시겠습니까?\n소요 시간: 약 1분";
-/** 패치 후 게임 자동 실행 as the browser last had it set. */
-let autoStartWas = false;
+/** Whether the settings the browser last had set called for administrator rights. */
+let neededRights = false;
 /**
  * What the page is to ask once settings are set in the browser. On the screen `#rights` the
- * app runs without administrator rights: switching 패치 후 게임 자동 실행 on asks whether it
- * is to start again with them, as the backend has the page ask.
+ * app runs without administrator rights: once 패치 후 게임 자동 실행 is on and the game is started
+ * with its launcher (`needsRights`), whichever was set last, it asks whether the app is to start
+ * again with them. Nexon Plug is taken to be there, so with it chosen nothing is asked; the
+ * backend asks then too where Nexon Plug could not be used.
  */
-export function browserAsks(autoStart: boolean) {
-  const switchedOn = autoStart && !autoStartWas;
-  autoStartWas = autoStart;
-  return asked === "rights" && switchedOn
+export function browserAsks(needsRights: boolean) {
+  const nowNeeded = needsRights && !neededRights;
+  neededRights = needsRights;
+  return asked === "rights" && nowNeeded
     ? "게임 자동 실행에는 관리자 권한이 필요합니다.\n관리자 권한으로 다시 시작하시겠습니까?"
     : null;
 }

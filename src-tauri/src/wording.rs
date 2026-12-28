@@ -107,10 +107,18 @@ pub(crate) fn quit_first(game: &str) -> String {
     format!("{game}를 종료한 후 실행해 주세요.")
 }
 
-/// What the user is asked as they switch 패치 후 게임 자동 실행 on in an app that runs without
-/// administrator rights; see [`crate::rights`].
+/// What the user is asked as they set it so that the launcher starts the game by itself, in an
+/// app that runs without administrator rights; see [`crate::game::needs_rights`] and
+/// [`crate::rights`].
 pub(crate) const ASKS_TO_RESTART_WITH_RIGHTS: &str =
     "게임 자동 실행에는 관리자 권한이 필요합니다.\n관리자 권한으로 다시 시작하시겠습니까?";
+
+/// What is said to whoever presses 게임 실행 with 넥슨플러그 chosen on a PC without Nexon Game
+/// Manager, which answers the address and would install Nexon Plug, where the page Nexon Plug
+/// is installed from could not be opened: with that page open, this app says nothing. The
+/// first sentence is Nexon's own.
+pub(crate) const NEEDS_NEXON_PLUG: &str =
+    "게임 이용을 위해 넥슨플러그가 필요합니다.\n설치하거나 게임 실행 방식을 변경해 주세요.";
 
 /// A time something takes, as roughly as it is known: in minutes from 55 seconds on, and
 /// below that rounded up to ten seconds. The page words the time a run still needs by the

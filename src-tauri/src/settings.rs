@@ -6,6 +6,7 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::desk::tell_app;
+use crate::game::needs_rights;
 use crate::rights::elevated;
 use crate::state::Patcher;
 use crate::window::settle_tray;
@@ -21,6 +22,8 @@ pub(crate) struct Settings {
     pub(crate) maintenance_alert: bool,
     /// Which of the notifications about patches are shown; see [`PatchAlert`].
     pub(crate) patch_alert: PatchAlert,
+    /// Which program the game is started by; see [`StartWay`].
+    pub(crate) start_way: StartWay,
     /// Start the game by itself once a patch is done and the game can be played.
     pub(crate) auto_start: bool,
     /// Close this app when it has started the game.
@@ -43,6 +46,7 @@ impl Default for Settings {
             auto_patch: false,
             maintenance_alert: true,
             patch_alert: PatchAlert::All,
+            start_way: StartWay::DEFAULT,
             auto_start: false,
             exit_after_start: false,
             background: false,
@@ -81,6 +85,9 @@ impl Settings {
             if let Some(alert) = line.strip_prefix("patch-alert ").and_then(PatchAlert::named) {
                 settings.patch_alert = alert;
             }
+            if let Some(way) = line.strip_prefix("start-way ").and_then(StartWay::named) {
+                settings.start_way = way;
+            }
             if let Some(kind) = line.strip_prefix("storage ").and_then(DriveKind::named) {
                 settings.storage = kind;
             }
@@ -99,6 +106,10 @@ impl Settings {
         // means: the file of a user who left it so is the one older releases wrote.
         if self.patch_alert != PatchAlert::All {
             lines.push(format!("patch-alert {}", self.patch_alert.word()));
+        }
+        // The same: only where it is not the way a file without the line means.
+        if self.start_way != StartWay::DEFAULT {
+            lines.push(format!("start-way {}", self.start_way.word()));
         }
         lines.push(format!("storage {}", self.storage.word()));
         std::fs::write(data.join(FILE), lines.join("\n"))
@@ -153,6 +164,40 @@ impl PatchAlert {
     }
 }
 
+/// Which program the game is started by: 게임 실행 방식.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum StartWay {
+    /// By Nexon Plug, with the address Nexon's own desktop shortcut opens: 넥슨플러그. For the
+    /// install Nexon's software knows; any other is started by its launcher all the same.
+    NexonPlug,
+    /// By the launcher in the install folder: 게임 런처.
+    Launcher,
+}
+
+impl StartWay {
+    /// The way of a user who has chosen none, which is also what a settings file from before
+    /// there was a choice means. To change it is to change it for everybody who left it so.
+    pub(crate) const DEFAULT: StartWay = StartWay::NexonPlug;
+
+    /// The way a line of the settings file names: `start-way launcher`. A word this app does
+    /// not know names none.
+    fn named(word: &str) -> Option<StartWay> {
+        match word.trim() {
+            "nexon-plug" => Some(StartWay::NexonPlug),
+            "launcher" => Some(StartWay::Launcher),
+            _ => None,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            StartWay::NexonPlug => "nexon-plug",
+            StartWay::Launcher => "launcher",
+        }
+    }
+}
+
 /// What kind of drive the engine is to take the game to be on: find out by itself, or be
 /// told.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -193,9 +238,11 @@ impl DriveKind {
 }
 
 /// Takes in what the user has set on the page, and keeps it. Hands back a question for the
-/// page to ask, where what was set calls for one: switching 패치 후 게임 자동 실행 on in an app
-/// that runs without administrator rights asks whether it is to start again with them; see
-/// [`crate::rights`]. The setting is kept whatever the answer, and a yes is given by
+/// page to ask, where what was set calls for one: in an app that runs without administrator
+/// rights, setting it so that the launcher starts the game by itself asks whether the app is to
+/// start again with them. That comes of switching 패치 후 게임 자동 실행 on, and of choosing the
+/// launcher with it on; see [`asks_for_rights`] and [`crate::rights`]. The setting is kept
+/// whatever the answer, and a yes is given by
 /// [`restart_with_rights`](crate::rights::restart_with_rights).
 #[tauri::command]
 pub(crate) fn set_settings(
@@ -208,7 +255,7 @@ pub(crate) fn set_settings(
     let settings = Settings { storage, ..settings };
     settings.save(&patcher.data).map_err(|_| NOT_KEPT.to_owned())?;
     let before = std::mem::replace(&mut *patcher.settings.lock().unwrap(), settings);
-    let asks = patcher.standing(elevated()).asks(before.auto_start, settings.auto_start);
+    let asks = asks_for_rights(&patcher, &before, &settings, elevated());
     if before.background != settings.background {
         settle_tray(&app);
     }
@@ -221,6 +268,26 @@ pub(crate) fn set_settings(
     // user may be the app's to start from here on.
     tell_app(&app, &patcher);
     Ok(asks.then_some(ASKS_TO_RESTART_WITH_RIGHTS))
+}
+
+/// Whether the user is asked if the app is to start again with administrator rights, now
+/// that they have set `settings` where `before` was set. `elevated` says whether it runs with
+/// them already.
+///
+/// Whether the rights are needed goes by two of the settings and by this PC (see
+/// [`needs_rights`]). Only a change of those two looks at the PC: this is called on the
+/// window's thread, and the look reads the install folder.
+///
+/// This PC may have changed since `before` was set, with nobody asked: Nexon Plug was taken
+/// off it, say, so that the launcher has become what starts the game. Choosing the launcher
+/// is therefore asked about as something new, whatever `before` would come to by now.
+pub(crate) fn asks_for_rights(patcher: &Patcher, before: &Settings, settings: &Settings, elevated: bool) -> bool {
+    if (before.auto_start, before.start_way) == (settings.auto_start, settings.start_way) {
+        return false;
+    }
+    let to_launcher = before.start_way != StartWay::Launcher && settings.start_way == StartWay::Launcher;
+    let needed = !to_launcher && needs_rights(patcher, before);
+    patcher.standing(elevated).asks(needed, needs_rights(patcher, settings))
 }
 
 /// What is said where what the user set cannot be kept.
@@ -267,6 +334,7 @@ mod tests {
             auto_patch: true,
             maintenance_alert: false,
             patch_alert: PatchAlert::All,
+            start_way: StartWay::NexonPlug,
             auto_start: true,
             exit_after_start: true,
             background: true,
@@ -325,6 +393,56 @@ mod tests {
         std::fs::write(scratch.0.join("settings"), "patch-alert off \r\nbackground on\r\n").unwrap();
         let read = Settings::load(&scratch.0);
         assert_eq!(read, Settings { patch_alert: PatchAlert::Off, background: true, ..Settings::default() });
+    }
+
+    /// A way of starting the game that is not the usual one is a line of its own, beside the
+    /// lines older releases wrote, which stay as they were. The usual one again, and the file
+    /// is the one they wrote.
+    #[test]
+    fn the_start_way_is_a_line_of_its_own_where_it_is_not_the_default() {
+        let scratch = Scratch::new("settings-start-way");
+        let settings = Settings { start_way: StartWay::Launcher, ..Settings::default() };
+        settings.save(&scratch.0).unwrap();
+        let written = std::fs::read_to_string(scratch.0.join("settings")).unwrap();
+        assert_eq!(written.lines().filter(|said| *said == "start-way launcher").count(), 1, "{written}");
+        let known: Vec<&str> = written.lines().filter(|said| *said != "start-way launcher").collect();
+        assert_eq!(known.join("\n"), AS_INSTALLED);
+        assert_eq!(Settings::load(&scratch.0), settings);
+
+        Settings::default().save(&scratch.0).unwrap();
+        assert_eq!(std::fs::read_to_string(scratch.0.join("settings")).unwrap(), AS_INSTALLED);
+        assert_eq!(Settings::load(&scratch.0).start_way, StartWay::NexonPlug);
+    }
+
+    /// A user who comes from a release without the choice has a file that does not name it,
+    /// and gets Nexon Plug. So does one whose file names it by a word this app does not know.
+    #[test]
+    fn a_start_way_that_is_not_named_or_unknown_is_nexon_plug() {
+        let scratch = Scratch::new("settings-start-way-unknown");
+        let files = [AS_INSTALLED, "start-way", "start-way  ", "start-way browser", "start-way LAUNCHER"];
+        for file in files {
+            std::fs::write(scratch.0.join("settings"), file).unwrap();
+            assert_eq!(Settings::load(&scratch.0).start_way, StartWay::NexonPlug, "{file:?}");
+        }
+        // Lines written by hand, with a space after them and Windows' line ends, are read.
+        for (word, way) in [("launcher", StartWay::Launcher), ("nexon-plug", StartWay::NexonPlug)] {
+            std::fs::write(scratch.0.join("settings"), format!("start-way {word} \r\nbackground on\r\n")).unwrap();
+            let read = Settings::load(&scratch.0);
+            assert_eq!(read, Settings { start_way: way, background: true, ..Settings::default() });
+        }
+    }
+
+    /// The page is told the way of starting under its own name, a word for each, and gives it
+    /// back the same way.
+    #[test]
+    fn the_page_has_the_start_way_under_its_own_names() {
+        assert_eq!(serde_json::to_value(Settings::default()).unwrap()["startWay"], "nexonPlug");
+        for (way, word) in [(StartWay::NexonPlug, "nexonPlug"), (StartWay::Launcher, "launcher")] {
+            let settings = Settings { start_way: way, ..Settings::default() };
+            let told = serde_json::to_value(settings).unwrap();
+            assert_eq!(told["startWay"], word);
+            assert_eq!(serde_json::from_value::<Settings>(told).unwrap(), settings, "{word}");
+        }
     }
 
     /// Taking the immediate way where it is offered chooses it as the choice of the way does:

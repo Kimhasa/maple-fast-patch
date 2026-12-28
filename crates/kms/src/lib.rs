@@ -77,6 +77,9 @@ pub struct Client {
     maintenance: &'static notice::Sources,
 }
 
+/// The official page Nexon Plug is installed from.
+pub const NEXON_PLUG_PAGE: &str = "https://nexonplug.nexon.com/kr";
+
 /// The live game.
 pub static LIVE: Client = Client {
     server: Server::Live,
@@ -303,6 +306,11 @@ mod tests {
         // The test world's version cannot be guessed from the registry; it has to be proven.
         assert_eq!(TEST.version_hint(), None);
         assert_eq!((LIVE.known_version(), TEST.known_version()), (Some(422), Some(1208)));
+    }
+
+    #[test]
+    fn nexon_plug_is_installed_from_nexons_own_page() {
+        assert_eq!(NEXON_PLUG_PAGE, "https://nexonplug.nexon.com/kr");
     }
 
     #[test]

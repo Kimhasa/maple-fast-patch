@@ -36,6 +36,12 @@
 //!   patch files count it (`900`), for an install folder that is not the one in the
 //!   registry. It stands in for the registry's guess and for nothing else: what the app
 //!   works out or patches to is recorded, and a record goes first, as always.
+//! - `MFP_LIVE_NEXON_PLUG=ready`, `manager` or `missing`: what of Nexon's software is on
+//!   this PC, whatever is: Nexon Game Manager and Nexon Plug, the manager alone (which
+//!   installs Nexon Plug when the game is started by its address), or neither. Set to any of
+//!   them, the made-up install goes for the one Nexon's software knows, so that the 넥슨플러그
+//!   way of starting the game can be seen with it. Any other word counts as unset. There is
+//!   no such variable for the test world, which is never started that way.
 //!
 //! Two are not of one client:
 //!
@@ -51,11 +57,20 @@
 //! An address may be plain `http://`. What stands in is written to the log when the app
 //! starts.
 //!
-//! Starting the game needs no switch. The app starts the launcher that is in the install
-//! folder, in every build, and a made-up install has a stand-in there, which adds a line to
-//! the file that `MFP_FAKE_LAUNCHED` names (see `fake_launcher`). A made-up install without
-//! the stand-in is not started at all, and the screen says that the launcher is not found:
-//! the address Nexon's shortcut uses is only ever opened for the registered install.
+//! Starting the game needs no switch. A made-up install is started by the launcher that is
+//! in its folder, whichever way of starting is chosen, and has a stand-in there, which adds a
+//! line to the file that `MFP_FAKE_LAUNCHED` names (see `fake_launcher`). A made-up install
+//! without the stand-in is not started at all, and the screen says that the launcher is not
+//! found: the address Nexon's software answers to is only ever for the install it knows.
+//!
+//! No debug build opens that address, or any page of Nexon's, whatever is set and also with
+//! `MFP_ALLOW_REAL=1`: it writes `would open <address>` to the log and goes on as if it had
+//! (see `shell`). With `MFP_LIVE_NEXON_PLUG` set, that line is all there is to see of a start
+//! by Nexon Plug. A copy that was started again with administrator rights and has lost the
+//! variable on the way starts the stand-in for the launcher, as without it.
+//!
+//! A release build does open them, also one that was given a data folder with
+//! `MFP_DATA_DIR`: it is the real game that such a copy starts.
 //!
 //! # A session against a made-up world
 //!
@@ -134,6 +149,8 @@ use std::path::{Path, PathBuf};
 
 use mfp_kms::{Client, Server};
 
+use crate::shell::NexonSoftware;
+
 /// The variable that names the app's data folder in place of the usual one.
 pub(crate) const DATA_DIR: &str = "MFP_DATA_DIR";
 
@@ -181,6 +198,7 @@ pub(crate) struct StandIns {
     inspection: Option<String>,
     board: Option<String>,
     version: Option<u32>,
+    nexon: Option<NexonSoftware>,
     refuse_real: bool,
 }
 
@@ -207,6 +225,15 @@ impl StandIns {
                 inspection: address("INSPECTION").filter(|_| listed),
                 board: address("BOARD"),
                 version: of_client("VERSION").and_then(|number| number.parse().ok()),
+                // The test world is never started by Nexon Plug: nothing asks about it there.
+                nexon: of_client("NEXON_PLUG").filter(|_| server == Server::Live).and_then(|word| {
+                    match word.as_str() {
+                        "ready" => Some(NexonSoftware::Plug),
+                        "manager" => Some(NexonSoftware::ManagerOnly),
+                        "missing" => Some(NexonSoftware::NoManager),
+                        _ => None,
+                    }
+                }),
                 refuse_real: set("MFP_ALLOW_REAL").as_deref() != Some("1"),
             }
         }
@@ -220,12 +247,20 @@ impl StandIns {
     /// What stands in and what is turned down, for a line in the log. `None` when nothing
     /// is, as in every release build.
     pub(crate) fn told(&self) -> Option<String> {
-        let StandIns { patch_files, inspection, board, version, refuse_real } = self;
+        let StandIns { patch_files, inspection, board, version, nexon, refuse_real } = self;
         let told: Vec<String> = [
             patch_files.as_ref().map(|from| format!("patch files from {from}")),
             inspection.as_ref().map(|at| format!("inspection service at {at}")),
             board.as_ref().map(|at| format!("notice board at {at}")),
             version.map(|number| format!("installed version {number} where the registry knows none")),
+            nexon.map(|nexon| {
+                match nexon {
+                    NexonSoftware::Plug => "Nexon Plug taken to be there",
+                    NexonSoftware::ManagerOnly => "Nexon Plug taken to be missing and Nexon Game Manager there",
+                    NexonSoftware::NoManager => "Nexon Plug and Nexon Game Manager taken to be missing",
+                }
+                .to_owned()
+            }),
             refuse_real.then(|| "folders under Nexon are turned down".to_owned()),
         ]
         .into_iter()
@@ -264,6 +299,11 @@ impl StandIns {
         self.version
     }
 
+    /// What of Nexon's software is taken to be on this PC, where that was said.
+    pub(crate) fn nexon_software(&self) -> Option<NexonSoftware> {
+        self.nexon
+    }
+
     /// Whether `dir` is turned down as an install folder: it is where a real game lives,
     /// and this build leaves those alone. That is a folder under `Nexon`, by its path as
     /// given or by where that leads, and the folder the Nexon installer registered wherever
@@ -288,6 +328,7 @@ impl StandIns {
             inspection: Some("http://127.0.0.1:18421/inspection".to_owned()),
             board: Some("http://127.0.0.1:18421/board".to_owned()),
             version: Some(900),
+            nexon: Some(NexonSoftware::Plug),
             refuse_real: true,
         }
     }
@@ -315,11 +356,14 @@ mod tests {
         ("MFP_LIVE_INSPECTION", "http://127.0.0.1:18421/inspection"),
         ("MFP_LIVE_BOARD", "http://127.0.0.1:18421/board"),
         ("MFP_LIVE_VERSION", "900"),
+        ("MFP_LIVE_NEXON_PLUG", "ready"),
         ("MFP_TEST_PATCH_FILES", "http://127.0.0.1:18422/PatchT"),
         // Not a switch: the service does not list the test world, and nothing is asked of it.
         ("MFP_TEST_INSPECTION", "http://127.0.0.1:18422/inspection"),
         ("MFP_TEST_BOARD", "http://127.0.0.1:18422/board-test"),
         ("MFP_TEST_VERSION", "1900"),
+        // Nor is this one: the test world is never started by Nexon Plug.
+        ("MFP_TEST_NEXON_PLUG", "ready"),
         ("MFP_ALLOW_REAL", "1"),
     ];
 
@@ -353,6 +397,7 @@ mod tests {
                 inspection: Some("http://127.0.0.1:18421/inspection".to_owned()),
                 board: Some("http://127.0.0.1:18421/board".to_owned()),
                 version: Some(900),
+                nexon: Some(NexonSoftware::Plug),
                 refuse_real: false,
             }
         );
@@ -364,6 +409,7 @@ mod tests {
                 inspection: None,
                 board: Some("http://127.0.0.1:18422/board-test".to_owned()),
                 version: Some(1900),
+                nexon: None,
                 refuse_real: false,
             }
         );
@@ -393,6 +439,29 @@ mod tests {
         // What is no number is no version.
         let odd = StandIns::read(Server::Live, &among(&[("MFP_LIVE_VERSION", "1.2.900")]));
         assert_eq!(odd.version(), None);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn nexons_software_is_stood_in_for_by_three_words_only() {
+        let told = |word: &'static str| {
+            StandIns::read(Server::Live, &|name| (name == "MFP_LIVE_NEXON_PLUG").then(|| word.to_owned()))
+        };
+        let words = ["ready", " manager ", "missing"];
+        let read = words.map(|word| told(word).nexon_software());
+        let meant = [NexonSoftware::Plug, NexonSoftware::ManagerOnly, NexonSoftware::NoManager];
+        assert_eq!(read, meant.map(Some));
+        let lines = [
+            "Nexon Plug taken to be there,",
+            "Nexon Plug taken to be missing and Nexon Game Manager there,",
+            "Nexon Plug and Nexon Game Manager taken to be missing,",
+        ];
+        for (word, line) in words.into_iter().zip(lines) {
+            assert!(told(word).told().is_some_and(|told| told.starts_with(line)), "{word:?}");
+        }
+        for word in ["", "1", "yes", "Ready", "gone", "Manager", "plug"] {
+            assert_eq!(told(word), StandIns { refuse_real: true, ..StandIns::default() }, "{word:?}");
+        }
     }
 
     #[cfg(debug_assertions)]

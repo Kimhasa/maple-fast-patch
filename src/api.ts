@@ -22,12 +22,15 @@ import type { AppView, AppWord, Checking, Progress, ServerId, Settings, SiteView
 export const takeSnapshot = () => (inApp ? invoke<AppView>("snapshot") : Promise.resolve(browserView));
 /**
  * Has the backend keep what the user has set. Resolves to a question for the page to ask,
- * where what was set calls for one, and to `null` otherwise. The backend asks one when
- * 패치 후 게임 자동 실행 is switched on in an app that runs without administrator rights:
+ * where what was set calls for one, and to `null` otherwise. The backend asks one of an app
+ * that runs without administrator rights, when 패치 후 게임 자동 실행 comes to start the game
+ * with its launcher by what was set, and whenever the launcher is newly chosen with it on:
  * whether the app is to start again with them. What was set is kept whatever the answer.
  */
 export const setSettings = (settings: Settings) =>
-  inApp ? invoke<string | null>("set_settings", { settings }) : Promise.resolve(browserAsks(settings.autoStart));
+  inApp
+    ? invoke<string | null>("set_settings", { settings })
+    : Promise.resolve(browserAsks(settings.autoStart && settings.startWay === "launcher"));
 /**
  * Starts the app again with administrator rights: the user said yes to the question the
  * backend had the page ask. Windows asks once more, in a prompt of its own, and the app
@@ -92,12 +95,17 @@ export const openReleasePage = () => (inApp ? invoke<void>("open_release_page") 
  */
 export const openNoticePage = (server: ServerId) =>
   inApp ? invoke<void>("open_notice", { server }) : Promise.resolve();
-/** Lets the user pick the install folder of `server`, in a dialog the backend opens, and uses what they pick. */
+/**
+ * Lets the user pick the install folder of `server`, in a dialog the backend opens, and uses
+ * what they pick. Resolves to a question for the page to ask, as `setSettings` does, where
+ * the folder calls for one: with it, the game's launcher is what would start the game by
+ * itself, and the app runs without administrator rights.
+ */
 export const pickInstallDir = (server: ServerId) =>
-  inApp ? invoke<void>("pick_install_dir", { server }) : Promise.resolve();
-/** Goes back from a folder the user picked to the one that is found automatically. */
+  inApp ? invoke<string | null>("pick_install_dir", { server }) : Promise.resolve(null);
+/** Goes back from a folder the user picked to the one that is found automatically. Resolves as `pickInstallDir` does. */
 export const resetInstallDir = (server: ServerId) =>
-  inApp ? invoke<void>("reset_install_dir", { server }) : Promise.resolve();
+  inApp ? invoke<string | null>("reset_install_dir", { server }) : Promise.resolve(null);
 /**
  * How the last run that finished went, as text to copy: the time each step took and what
  * kind of PC it ran on. `null` when no run has finished since the app was started.

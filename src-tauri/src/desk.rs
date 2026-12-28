@@ -491,7 +491,7 @@ fn act(app: &AppHandle, patcher: &Patcher, site: &Site) {
                 if !claims_game_start(patcher, site) {
                     return;
                 }
-                match start_game(app, patcher, site) {
+                match start_game(app, patcher, site, true) {
                     Ok(()) => site.log("started the game after the patch"),
                     Err(err) => {
                         update(app, patcher, site, |flow| flow.game_due = false);

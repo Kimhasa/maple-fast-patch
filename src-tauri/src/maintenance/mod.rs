@@ -12,9 +12,9 @@ use mfp_engine::download;
 use mfp_kms::notice;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_opener::OpenerExt;
 
 use crate::clock::{Clock, pc_now};
+use crate::shell::open_page;
 use crate::state::{Patcher, Site};
 use crate::window::notify;
 
@@ -196,10 +196,10 @@ fn notice_page(sources: &notice::Sources, id: Option<u32>) -> String {
 ///
 /// Where it could not be opened, nothing is said: the one sentence the app has for a page
 /// that did not open is about the page a download is on. The log says so.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn open_notice(app: AppHandle, patcher: State<Patcher>, server: String) {
     let Some(site) = patcher.site_named(&server) else { return };
-    if app.opener().open_url(notice_address(site), None::<&str>).is_err() {
+    if open_page(&app, &notice_address(site)).is_err() {
         site.log("could not open the maintenance notice");
     }
 }

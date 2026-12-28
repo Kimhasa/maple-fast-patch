@@ -1331,6 +1331,14 @@ fn a_download_that_brings_nothing_is_quiet_after_four_seconds_and_the_button_res
     flow.launched(start);
     assert!(flow.facts(&world(start + seconds(4))).launching);
     assert!(!flow.facts(&world(start + seconds(5))).launching);
+
+    // While Nexon's software installs Nexon Plug it rests for as long as it was told, and the
+    // next start rests as usual again.
+    flow.launched_for(start, seconds(60));
+    assert!(flow.facts(&world(start + seconds(59))).launching);
+    assert!(!flow.facts(&world(start + seconds(60))).launching);
+    flow.launched(start + seconds(70));
+    assert!(!flow.facts(&world(start + seconds(75))).launching);
 }
 
 /// A client that is not installed costs nothing: its patch server is not asked, and

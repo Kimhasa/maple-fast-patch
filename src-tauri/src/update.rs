@@ -6,11 +6,11 @@ use std::time::Duration;
 use mfp_engine::download;
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
-use tauri_plugin_opener::OpenerExt;
 
 use crate::desk::tell_app;
 use crate::log::log_line;
 use crate::maintenance::own_delay;
+use crate::shell::open_page;
 use crate::state::{Patcher, Site};
 
 /// Word of a newer version of this app than the one running.
@@ -168,15 +168,15 @@ pub(crate) fn watch_updates(app: AppHandle) {
 ///
 /// Where it could not be opened, nothing is said: the one sentence the app has for a page
 /// that did not open is about the page a download is on. The log says so.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn open_bug_report_page(app: AppHandle) {
-    if app.opener().open_url(BUG_REPORTS_URL, None::<&str>).is_err() {
+    if open_page(&app, BUG_REPORTS_URL).is_err() {
         log_line("could not open the page for bug reports");
     }
 }
 
 /// Opens the page a newer version of this app is downloaded from.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn open_release_page(app: AppHandle) -> Result<(), String> {
-    app.opener().open_url(RELEASES_URL, None::<&str>).map_err(|_| "다운로드 페이지를 열 수 없습니다.".to_owned())
+    open_page(&app, RELEASES_URL).map_err(|_| "다운로드 페이지를 열 수 없습니다.".to_owned())
 }

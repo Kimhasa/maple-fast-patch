@@ -382,6 +382,8 @@ pub(crate) struct Flow {
     heard_at: Option<Instant>,
     /// When the game was last started.
     launched_at: Option<Instant>,
+    /// How long the button that starts the game rests from then on.
+    rest: Duration,
     /// When the install folder was last looked at.
     looked_at: Option<Instant>,
     /// A look is due at once, whenever the last one was.
@@ -416,6 +418,7 @@ impl Flow {
             failures_shown: 0,
             heard_at: None,
             launched_at: None,
+            rest: LAUNCH_REST,
             looked_at: None,
             look_now: false,
             woken: false,
@@ -449,7 +452,7 @@ impl Flow {
             checking_files: world.checking_files,
             update_asked: world.update_asked,
             quiet: self.quiet(world.now),
-            launching: self.launched_at.is_some_and(|at| world.now.saturating_duration_since(at) < LAUNCH_REST),
+            launching: self.launched_at.is_some_and(|at| world.now.saturating_duration_since(at) < self.rest),
         }
     }
 
@@ -795,8 +798,16 @@ impl Flow {
 
     /// The game was started: by the button, or by the app itself.
     pub(crate) fn launched(&mut self, now: Instant) {
+        self.launched_for(now, LAUNCH_REST);
+    }
+
+    /// The game was started, and the button that starts it rests for `rest` and not as long
+    /// as usual: Nexon's software is to install Nexon Plug first, and a second press while it
+    /// does would only have it begin again.
+    pub(crate) fn launched_for(&mut self, now: Instant, rest: Duration) {
         self.game_due = false;
         self.launched_at = Some(now);
+        self.rest = rest;
     }
 
     /// What the site remembers of this session; see [`Remembered`].

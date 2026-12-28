@@ -1,5 +1,5 @@
 import { type KeyboardEvent, useState } from "react";
-import type { PatchAlert, Settings } from "./types";
+import type { Settings } from "./types";
 import * as patcher from "./patcher";
 
 /**
@@ -16,6 +16,7 @@ const groups: [string, [keyof Settings, string, string][]][] = [
   [
     "게임 실행",
     [
+      ["startWay", "게임 실행 방식", "게임 실행 시 사용할 프로그램 선택"],
       ["autoStart", "패치 후 게임 자동 실행", "패치 완료 및 서버 오픈 시 게임 자동 실행"],
       ["exitAfterStart", "게임 실행 후 종료", "게임 실행 시 프로그램 자동 종료"],
     ],
@@ -34,7 +35,11 @@ const groups: [string, [keyof Settings, string, string][]][] = [
  * The settings that are a choice of more than on and off: what each choice is called, in the
  * order they stand side by side. Every other setting is a switch.
  */
-const choices: { patchAlert: [PatchAlert, string][] } = {
+const choices: { [Name in "startWay" | "patchAlert"]: [Settings[Name], string][] } = {
+  startWay: [
+    ["nexonPlug", "넥슨플러그"],
+    ["launcher", "게임 런처"],
+  ],
   patchAlert: [
     ["all", "모두"],
     ["failures", "실패만"],

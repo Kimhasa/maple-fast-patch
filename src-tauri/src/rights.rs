@@ -8,11 +8,19 @@
 //! is there to answer the prompt. An app that runs with administrator rights already hands
 //! them on to what it starts, and there is no prompt at that moment.
 //!
-//! So the app asks for them while the user is there: when 패치 후 게임 자동 실행 is switched
-//! on, and as it starts with that set. It asks by Windows' own prompt and in no other way,
-//! and only after the user has said yes in the app or has the setting on. With them it is
-//! another process: the app starts itself again and leaves, and the copy that replaces it
-//! waits for it to be gone before it becomes the app (see [`Handover`]).
+//! That is so for a start by the game's launcher. With 넥슨플러그 chosen the app has Nexon's own
+//! software start the game, and its rights never reach that: what answers an address is
+//! started by the desktop, with the rights a double click there gives it (see
+//! [`crate::shell`]). Asking for them would then be a prompt for nothing.
+//!
+//! So the app asks for them while the user is there, and only where the launcher would start
+//! the game by itself (see [`needs_rights`]): when 패치 후 게임 자동 실행 is switched on, when
+//! the way of starting is changed to the launcher with it on, when a folder is chosen that only
+//! the launcher starts, and as the app starts with it set so.
+//! It asks by Windows' own prompt and in no other way, and only after the user has said yes
+//! in the app or has it set so. With them it is another process: the app starts itself again
+//! and leaves, and the copy that replaces it waits for it to be gone before it becomes the
+//! app (see [`Handover`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,6 +30,7 @@ use std::time::Duration;
 use tauri::{AppHandle, State};
 
 use crate::flow::Remembered;
+use crate::game::needs_rights;
 use crate::log::log_line;
 use crate::state::Patcher;
 
@@ -51,16 +60,16 @@ impl Standing {
     }
 
     /// Whether the user is asked if the app is to start again with administrator rights:
-    /// 패치 후 게임 자동 실행 has gone from `was_set` to `set`. They are asked as they switch
-    /// it on, where saying yes can be acted on at once. Nothing is asked of a setting that
-    /// was on already, or of one that is switched off.
+    /// that the launcher is to start the game by itself has gone from `was_set` to `set` (see
+    /// [`needs_rights`]). They are asked as they set it so, where saying yes can be acted on at
+    /// once. Nothing is asked where it was set so already, or no longer is.
     pub(crate) fn asks(self, was_set: bool, set: bool) -> bool {
         !was_set && set && self.may_restart()
     }
 
     /// Whether the app starts itself again with administrator rights: as it starts, and
-    /// when the user has said yes to being asked. Only with 패치 후 게임 자동 실행 on
-    /// (`set`): it is what the rights are for.
+    /// when the user has said yes to being asked. Only where the launcher is to start the
+    /// game by itself (`set`; see [`needs_rights`]): it is what the rights are for.
     pub(crate) fn restarts(self, set: bool) -> bool {
         set && self.may_restart()
     }
@@ -229,7 +238,8 @@ pub(crate) fn take_over(handed: Option<&Handover>, beside: bool) {
 /// is due is started by this copy or by the one that takes over, and never by both.
 pub(crate) fn start_again_with_rights(patcher: &Patcher) -> bool {
     patcher.restarting.store(true, Ordering::SeqCst);
-    let set = patcher.settings.lock().unwrap().auto_start;
+    let settings = *patcher.settings.lock().unwrap();
+    let set = needs_rights(patcher, &settings);
     let may = patcher.standing(elevated()).restarts(set);
     let handover = Handover::of(patcher, BESIDE_THE_USUAL.load(Ordering::SeqCst));
     let own: Vec<String> = std::env::args().skip(1).collect();

@@ -22,6 +22,7 @@ use crate::maintenance::Told;
 use crate::measure::Measure;
 use crate::rights::Standing;
 use crate::settings::Settings;
+use crate::shell::{self, NexonSoftware};
 use crate::update::Update;
 use crate::wording::{APP_TITLE, describe_problem, quit_first, sentence};
 
@@ -199,10 +200,19 @@ pub(crate) trait Registry: Send + Sync {
     /// What the registry gives for the version of that install, as the patch files count
     /// it. A guess; see [`Client::version_hint`].
     fn version(&self) -> Option<u32>;
+
+    /// Whether the registry itself names the install folder, and it is there. The folder the
+    /// installer uses by default counts as the client's without that, but Nexon's own software
+    /// may not know of a game in it.
+    fn recorded(&self) -> bool;
+
+    /// What of Nexon's software that starts a game by its address is on this PC. The same for
+    /// every client; see [`shell::nexon_software`].
+    fn nexon_software(&self) -> NexonSoftware;
 }
 
-/// The registry of this PC, asked about one client; see [`Client::find_install_dir`] and
-/// [`Client::version_hint`].
+/// The registry of this PC, asked about one client; see [`Client::find_install_dir`],
+/// [`Client::version_hint`] and [`Client::recorded_install_dir`].
 struct Windows(&'static Client);
 
 impl Registry for Windows {
@@ -212,6 +222,14 @@ impl Registry for Windows {
 
     fn version(&self) -> Option<u32> {
         self.0.version_hint()
+    }
+
+    fn recorded(&self) -> bool {
+        self.0.recorded_install_dir().is_some_and(|dir| Path::new(&dir).is_dir())
+    }
+
+    fn nexon_software(&self) -> NexonSoftware {
+        shell::nexon_software()
     }
 }
 
@@ -405,6 +423,24 @@ impl Site {
     /// proves nothing about the folder.
     pub(crate) fn registry_version(&self) -> Option<u32> {
         self.registry.version()
+    }
+
+    /// Whether the registry itself names the client's install folder; see
+    /// [`Registry::recorded`].
+    pub(crate) fn recorded(&self) -> bool {
+        self.registry.recorded()
+    }
+
+    /// What of Nexon's software that starts a game by its address is on this PC; see
+    /// [`Registry::nexon_software`]. A build for trying the app out may have been told.
+    pub(crate) fn nexon_software(&self) -> NexonSoftware {
+        self.stand_ins.nexon_software().unwrap_or_else(|| self.registry.nexon_software())
+    }
+
+    /// Whether a build for trying the app out was told what of Nexon's software is there. The
+    /// made-up install such a session has then goes for one that Nexon's software knows.
+    pub(crate) fn nexon_software_stood_in(&self) -> bool {
+        self.stand_ins.nexon_software().is_some()
     }
 
     /// The registry's guess at the installed version, for an install folder that is not the

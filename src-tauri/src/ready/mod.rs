@@ -21,6 +21,7 @@ use tauri::{AppHandle, State};
 
 use crate::address::take;
 use crate::desk::{look_now, update};
+use crate::game::needs_rights;
 use crate::log::meet_install;
 use crate::offer::full_label;
 use crate::patching::taskbar_progress;
@@ -28,11 +29,13 @@ use crate::records::{
     Left, choose_dir, chosen_dir, forget_left_run, forget_version, found_unproven, install_dir, installed_version,
     kept_as, known_minor, last_patch, left_record, patched_before, to_apply, unsettled, version_proven,
 };
+use crate::rights::elevated;
+use crate::settings::Settings;
 use crate::state::{Check, CheckKind, LastPatch, Patcher, Site, Status, Target};
 use crate::window::pick_folder;
 use crate::wording::{
-    self, NO_FOLDER, RUN_AT_WORK, describe_error, describe_problem, drive_letter, gib, no_folder_of,
-    not_the_games_folder, sentence, size_label,
+    self, ASKS_TO_RESTART_WITH_RIGHTS, NO_FOLDER, RUN_AT_WORK, describe_error, describe_problem, drive_letter, gib,
+    no_folder_of, not_the_games_folder, sentence, size_label,
 };
 
 /// What there is to see of the install folder of `site`: the folder, the checks made before
@@ -474,33 +477,56 @@ fn space_check(
 }
 
 /// Lets the user pick the install folder of the client the page calls `server`, and uses
-/// the folder they pick. Nothing changes when they pick none.
+/// the folder they pick. Nothing changes when they pick none. Hands back a question for the
+/// page to ask, where the folder calls for one; see [`use_install_dir`].
 #[tauri::command(async)]
-pub(crate) fn pick_install_dir(app: AppHandle, patcher: State<Patcher>, server: String) -> Result<(), String> {
+pub(crate) fn pick_install_dir(
+    app: AppHandle,
+    patcher: State<Patcher>,
+    server: String,
+) -> Result<Option<&'static str>, String> {
     let site = patcher.site_named(&server).ok_or(NO_FOLDER)?;
     if patcher.running_for(site) {
         return Err(RUN_AT_WORK.into());
     }
     match pick_folder(&app) {
         Some(folder) => use_install_dir(&app, &patcher, site, Some(&folder.to_string_lossy())),
-        None => Ok(()),
+        None => Ok(None),
     }
 }
 
 /// Goes back from a folder the user picked to the one the Nexon installer recorded, for the
-/// client the page calls `server`.
+/// client the page calls `server`. Hands back a question as [`pick_install_dir`] does.
 #[tauri::command(async)]
-pub(crate) fn reset_install_dir(app: AppHandle, patcher: State<Patcher>, server: String) -> Result<(), String> {
+pub(crate) fn reset_install_dir(
+    app: AppHandle,
+    patcher: State<Patcher>,
+    server: String,
+) -> Result<Option<&'static str>, String> {
     let site = patcher.site_named(&server).ok_or(NO_FOLDER)?;
     use_install_dir(&app, &patcher, site, None)
 }
 
 /// Uses `folder` as the install folder of `site`. `None` goes back to the one the Nexon
 /// installer recorded.
-fn use_install_dir(app: &AppHandle, patcher: &Patcher, site: &Site, folder: Option<&str>) -> Result<(), String> {
+///
+/// Which folder is used decides what starts the game by itself: Nexon Plug starts the install
+/// Nexon's software knows, and the launcher any other (see [`needs_rights`]). Where the
+/// launcher has become what starts it with this folder (see [`launcher_starts_from`]), an
+/// app without administrator rights has the page ask whether it is to start again with them,
+/// as setting it so does; see [`crate::settings::set_settings`]. That question is what is
+/// handed back.
+fn use_install_dir(
+    app: &AppHandle,
+    patcher: &Patcher,
+    site: &Site,
+    folder: Option<&str>,
+) -> Result<Option<&'static str>, String> {
     if patcher.running_for(site) {
         return Err(RUN_AT_WORK.into());
     }
+    let settings = *patcher.settings.lock().unwrap();
+    let needed = launcher_starts_from(patcher, site, &settings);
     choose_dir(site, folder).map_err(|_| "설치 경로를 저장하지 못했습니다.".to_owned())?;
     // An address the user was being asked about was given for the folder before.
     site.asked_about.lock().unwrap().take();
@@ -510,7 +536,19 @@ fn use_install_dir(app: &AppHandle, patcher: &Patcher, site: &Site, folder: Opti
     // Another folder may be at another version: the look puts aside what was found for the
     // one before, and the server is asked about this one at once.
     look_now(app, patcher, site);
-    Ok(())
+    let asks = patcher.standing(elevated()).asks(needed, launcher_starts_from(patcher, site, &settings));
+    Ok(asks.then_some(ASKS_TO_RESTART_WITH_RIGHTS))
+}
+
+/// Whether the launcher would start the game by itself from the folder `site` uses now, in an
+/// app set as `settings` say: what the app needs administrator rights for.
+///
+/// Nothing is started from a folder that is not the client's game folder, so a folder picked
+/// by mistake asks nobody anything. Neither does the folder of a client this app was never
+/// tried on: that one is started by its user alone, and never by address.
+fn launcher_starts_from(patcher: &Patcher, site: &Site, settings: &Settings) -> bool {
+    let games = |dir: PathBuf| site.programs().check_install_dir(&dir).is_empty();
+    !site.untried() && install_dir(site).is_some_and(games) && needs_rights(patcher, settings)
 }
 
 /// Bytes in the work folder a paused or interrupted run left in the install folder.

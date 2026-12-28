@@ -24,6 +24,7 @@ mod rights;
 #[cfg(test)]
 mod scratch;
 mod settings;
+mod shell;
 mod shown;
 mod signed;
 mod state;
@@ -129,10 +130,12 @@ pub fn run() {
                 handed.taken_up(&patcher);
                 patcher.rights_declined.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            // The game is to be started by itself, which takes administrator rights where
-            // nobody is there to answer Windows' prompt: the app starts itself again with
-            // them now, before it has a window, and this copy leaves. If the user says no,
-            // it goes on as it is and does not ask again in this session.
+            // The game is to be started by itself, and by its launcher, which takes
+            // administrator rights where nobody is there to answer Windows' prompt: the app
+            // starts itself again with them now, before it has a window, and this copy
+            // leaves. If the user says no, it goes on as it is and does not ask again in this
+            // session. A start by Nexon Plug has no use for the rights, and none are asked
+            // for.
             if rights::start_again_with_rights(&patcher) {
                 handle.cleanup_before_exit();
                 std::process::exit(0);
